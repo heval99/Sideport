@@ -51,7 +51,7 @@ test('FIXED SP-06 (live): the chip number never exceeds the distinct patch names
         if (!sp.patchInfo(pkg)) continue;
         Object.assign(ctx, { packageId: pkg, encodedPackageId: pkg });
         sp.renderPatchChip(root, anchor, ctx);
-        const shown = Number(root.querySelector('.pas-chip span').textContent.match(/(\d+) patch/)[1]);
+        const shown = Number(root.querySelector('.pas-chip span').textContent.match(/up to (\d+) patch/)[1]);
         if (shown > names.get(pkg).size) { over += 1; worst.push([pkg, shown, names.get(pkg).size]); }
     }
     console.log(`# apps where the chip exceeds distinct names: ${over}`, worst.slice(0, 5).map(w => w.join(':')).join(', '));
@@ -66,7 +66,7 @@ test('official YouTube row: version wording and full-APK note (N12)', () => {
     const rows = sp.patchSources({ packageId: 'com.google.android.youtube', encodedPackageId: 'com.google.android.youtube' });
     const officialRow = rows.find(r => r.id === 'morphe-official');
     console.log(`# YouTube official hint: ${officialRow.hint}`);
-    assert.match(officialRow.hint, /^\d+ patches · for v\d+(\.\d+)+ · full APK only$/);
+    assert.match(officialRow.hint, /^up to \d+ patches · for v\d+(\.\d+)+ · full APK only$/);
 });
 
 test('community rows say "any version" when a bundle lists none', () => {
@@ -111,7 +111,7 @@ test('Morphe 304 path keeps the same apps objects (no rewrite of the data record
     const orig = t2.window.GM.setValue; t2.window.GM.setValue = async (k, v) => { writes.push(k); return orig(k, v); };
     const second = await t2.sp.refreshPatchIndex({ force: true });
     assert.equal(second.community.apps, first.community.apps);
-    assert.deepEqual([...writes], ['sideport-patch-meta-v3']);
+    assert.deepEqual([...writes], ['sideport-patch-meta-v4']);
     const conditional = t2.requests.filter(r => r.details.headers?.['If-None-Match']).length;
     assert.equal(conditional, 2);
     t2.window.close();
@@ -123,7 +123,7 @@ test('Morphe re-check timing: unlisted apps re-check after 5 minutes, listed app
     const index = t3.sp.getPatchIndexVar();
     const old = Date.now() - 6 * 60e3;
     t3.sp.setPatchIndex({ ...index, fetchedAt: old });
-    t3.store.set('sideport-patch-meta-v3', { ...t3.store.get('sideport-patch-meta-v3'), fetchedAt: old });
+    t3.store.set('sideport-patch-meta-v4', { ...t3.store.get('sideport-patch-meta-v4'), fetchedAt: old });
     const before = t3.requests.length;
     await t3.sp.getPatchIndex('com.google.android.youtube'); // patched → no re-check
     await wait(50);

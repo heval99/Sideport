@@ -128,19 +128,19 @@ test('UX-05: badges are hidden from screen readers; "not found" rows have no Dow
 
 test('UX-07: Reset asks first; a single click changes nothing and the question times out', async () => {
     const t = await boot({ route, replace: [['const RESET_CONFIRM_MS = 4000;', 'const RESET_CONFIRM_MS = 300;']] });
-    t.sp.saveSettings(s => { s.showMods = true; });
+    t.sp.saveSettings(s => { s.openInNewTab = false; });
     t.sp.openMenu('settings', false);
     const reset = () => [...t.document.querySelectorAll('.pas-footer .pas-text-btn')].find(b => /^Reset/.test(b.textContent));
     reset().click();
     assert.equal(reset().textContent, 'Reset all settings?');
     await wait(50);
-    assert.equal(t.sp.getSettings().showMods, true, 'one click resets nothing');
+    assert.equal(t.sp.getSettings().openInNewTab, false, 'one click resets nothing');
     await wait(400);
     assert.equal(reset().textContent, 'Reset', 'the question times out');
     reset().click();
     reset().click();
     await wait(50);
-    assert.equal(t.sp.getSettings().showMods, false);
+    assert.equal(t.sp.getSettings().openInNewTab, true);
     t.window.close();
 });
 

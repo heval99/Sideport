@@ -11,11 +11,13 @@ const SOURCE = readFileSync(SCRIPT_PATH, 'utf8');
 const EXPOSE = `state, probeCache, probeQueue, inflightRequests, recentFailures, getProbe, isReusable, runProbes, startDownload,
     openMenu, closeMenu, renderForCurrentPage, tryMount, teardown, gmFetch, expectSuccess, toPackageId, latestVersions,
     countPatchesByPackage, buildCommunityIndex, buildOfficialIndex, getPatchIndex, refreshPatchIndex, patchInfo, patchSources,
-    isPaidApp, readAppName, listApkComboVariants, versionFromFileName, positionMenu, SOURCES, SOURCE_BY_ID, getCachedProbe,
+    isPaidApp, readAppName, versionFromFileName, positionMenu, SOURCES, SOURCE_BY_ID, getCachedProbe,
     recheckSources, el, morpheAppUrl, renderSourcesView, saveSettings, loadSettings, fetchPatchIndex, probeApkPure,
     getSettings: () => settings, setSettings: value => { settings = value; }, getPatchIndexVar: () => patchIndex,
     setPatchIndex: value => { patchIndex = value; }, activeProbes: () => activeProbes, findActionWidget, applyTheme,
-    isAllowedHost, renderPatchChip, scanRepoPage, parseRepoPage, headerValue, fileNameFromHeaders, collectDiagnostics, updateRow, ensureMenu, attachPatchChip, readCachedPatchIndex, fetchIndexPart, patchStatusText, onPatchIndexUpdated`;
+    isAllowedHost, renderPatchChip, scanRepoPage, parseRepoPage, headerValue, fileNameFromHeaders, collectDiagnostics, updateRow, ensureMenu, attachPatchChip, readCachedPatchIndex, fetchIndexPart, patchStatusText, onPatchIndexUpdated,
+    displayVersion, targetVersions, isRecommendedBundle, PATCH_META_KEY, PATCH_DATA_KEY,
+    hostBackoff, hostQueues, autoCheckedSources, isValidIndexPart, retryAfterMs`;
 
 function instrument(source, { fast = false, exportHook = true, count = [], replace = [] } = {}) {
     let code = source;

@@ -11,7 +11,7 @@ const t = await boot({ route: d => (/morphe|patches-list/.test(d.url) ? { status
 const { sp, window } = t;
 test.after(() => window.close());
 
-const ctx = pkg => ({ packageId: pkg, encodedPackageId: encodeURIComponent(pkg), sessionId: sp.state.sessionId, appName: pkg, searchName: pkg, isFree: true });
+const ctx = pkg => ({ packageId: pkg, encodedPackageId: encodeURIComponent(pkg), sessionId: sp.state.sessionId, appName: pkg, isFree: true });
 const probe = async (id, pkg) => {
     try { return { ok: true, value: await sp.SOURCE_BY_ID.get(id).probe(ctx(pkg)) }; } catch (error) { return { ok: false, error: `${error.name}:${error.message}` }; }
 };
@@ -65,7 +65,7 @@ test('FIXED N8: a Guardian (Orbot) download starts instead of the "unrecognised 
     sp.openMenu('sources', false);
     await sp.startDownload(sp.SOURCE_BY_ID.get('guardian'), sp.state.mount.ctx);
     const row = window.document.querySelector('.pas-item[data-id="guardian"] .pas-row-sub').textContent;
-    assert.match(row, /^Download started/);
+    assert.match(row, /^Opened the download/);
     assert.ok(t.harness.opened.includes('https://raw.githubusercontent.com/guardianproject/fdroid-repo/master/fdroid/repo/orbot-latest.apk'));
 });
 
@@ -104,42 +104,6 @@ test('F-Droid archive: first link is the newest archived build of the right pack
     console.log('# archive version cell:', JSON.stringify(r.value.version));
 });
 
-test('Aptoide: live search has one exact listing, store "aptoide-web", malware.rank TRUSTED', async () => {
-    reply = () => ({ status: 200, text: live('apt_whatsapp.json') });
-    const r = await probe('aptoide', 'com.whatsapp');
-    assert.equal(r.value.version, '2.26.40.7');
-    assert.match(r.value.data.files[0].url, /^https:\/\/url-provider\.aptoide\.com\//);
-    const listing = JSON.parse(live('apt_whatsapp.json')).datalist.list.find(e => e.package === 'com.whatsapp');
-    assert.equal(listing.file.malware.rank, 'TRUSTED');
-});
-
-test('Aptoide: HTML (e.g. a block page) instead of JSON → "Unexpected response"', async () => {
-    reply = () => ({ status: 200, text: '<html>blocked</html>' });
-    assert.equal((await probe('aptoide', 'com.whatsapp')).error, 'SourceFailure:Unexpected response');
-});
-
-for (const [pkg, expected] of [
-    ['com.whatsapp', 'https://whatsapp-messenger.en.uptodown.com/android/download'],
-    ['org.fdroid.fdroid', 'https://f-droid.en.uptodown.com/android/download'],
-    ['com.spotify.music', 'https://spotify.en.uptodown.com/android/download'],
-    ['com.whatsapp.w4b', 'https://whatsapp-business.en.uptodown.com/android/download'],
-    ['com.nonexistent.sideportaudit', 'NotListed'],
-    ['com.example.whatsapp', 'NotListed']
-]) {
-    test(`Uptodown live page: ${pkg}`, async () => {
-        reply = () => ({ status: 200, text: live(`up_${pkg}.html`) });
-        const r = await probe('uptodown', pkg);
-        assert.equal(r.ok ? r.value.pageUrl : r.error.split(':')[0], expected);
-    });
-}
-
-test('Known limit: Uptodown search can return a related listing (org.telegram.messenger.web → Telegram)', async () => {
-    reply = () => ({ status: 200, text: live('up_org.telegram.messenger.web.html') });
-    const r = await probe('uptodown', 'org.telegram.messenger.web');
-    // Uptodown's "telegram" listing is org.telegram.messenger; the probe cannot tell the two apart.
-    assert.equal(r.value.pageUrl, 'https://telegram.en.uptodown.com/android/download');
-});
-
 // Live redirects captured 2026-10-11 (HEAD -L d.apkpure.com/b/{APK,XAPK}/<pkg>).
 const WINUDF = {
     fdroidApk: 'https://data.winudf.com/APK/b3JnLmZkcm9pZC5mZHJvaWRfMTAyMzA1Ml9mZTNiNjMzNA?_p=b3JnLmZkcm9pZC5mZHJvaWQ%3D&filename=F-Droid_1.23.2_APKPure.apk&full_size=12426276',
@@ -161,70 +125,26 @@ test('N10 guard: a real XAPK redirect is still available, with its version', asy
     assert.equal(r.value.version, '2.26.39.79');
 });
 
-test('N10 guard: the APK row accepts the same /APK/ redirect', async () => {
-    reply = () => ({ status: 200, finalUrl: WINUDF.fdroidApk, headers: disposition('F-Droid_1.23.2_APKPure.apk') });
-    const r = await probe('apkpure', 'org.fdroid.fdroid');
-    assert.equal(r.ok, true);
-    assert.equal(r.value.version, '1.23.2');
-});
-
 test('FIXED N5: an error status at the end of the winudf redirect is not "available"', async () => {
-    reply = () => ({ status: 403, finalUrl: 'https://data.winudf.com/APK/x?filename=A_1.0_APKPure.apk', headers: '' });
-    assert.equal((await probe('apkpure', 'com.a.b')).error, 'SourceFailure:HTTP 403');
-    reply = () => ({ status: 404, finalUrl: 'https://data.winudf.com/APK/x?filename=A_1.0_APKPure.apk', headers: '' });
-    assert.equal((await probe('apkpure', 'com.a.b')).error, 'NotListed:Not found');
+    reply = () => ({ status: 403, finalUrl: 'https://data.winudf.com/XAPK/x?filename=A_1.0_APKPure.xapk', headers: '' });
+    assert.equal((await probe('apkpure-xapk', 'com.a.b')).error, 'SourceFailure:HTTP 403');
+    reply = () => ({ status: 404, finalUrl: 'https://data.winudf.com/XAPK/x?filename=A_1.0_APKPure.xapk', headers: '' });
+    assert.equal((await probe('apkpure-xapk', 'com.a.b')).error, 'NotListed:Not found');
 });
 
 test('FIXED N13: without Content-Disposition the version comes from the ?filename= query', async () => {
-    reply = () => ({ status: 200, finalUrl: 'https://data.winudf.com/APK/abc?filename=F-Droid_1.23.2_APKPure.apk', headers: '' });
-    assert.equal((await probe('apkpure', 'org.fdroid.fdroid')).value.version, '1.23.2');
     reply = () => ({ status: 200, finalUrl: WINUDF.whatsappXapk, headers: '' });
     assert.equal((await probe('apkpure-xapk', 'com.whatsapp')).value.version, '2.26.39.79');
 });
 
 test('APKPure: no redirect to winudf → "No download redirect"; 404 → Not found', async () => {
     reply = () => ({ status: 200, finalUrl: 'https://apkpure.com/some-page', headers: '' });
-    assert.equal((await probe('apkpure', 'com.a.b')).error, 'SourceFailure:No download redirect');
-    reply = () => ({ status: 404, finalUrl: 'https://d.apkpure.com/b/APK/com.a.b?version=latest', headers: '' });
-    assert.equal((await probe('apkpure', 'com.a.b')).error, 'NotListed:Not found');
+    assert.equal((await probe('apkpure-xapk', 'com.a.b')).error, 'SourceFailure:No download redirect');
+    reply = () => ({ status: 404, finalUrl: 'https://d.apkpure.com/b/XAPK/com.a.b?version=latest', headers: '' });
+    assert.equal((await probe('apkpure-xapk', 'com.a.b')).error, 'NotListed:Not found');
 });
 
 await wait(0);
-const aptoideDownload = async listings => {
-    reply = d => (d.url.includes('web-api.aptoide.com') ? { status: 200, text: JSON.stringify({ datalist: { list: listings } }) } : { status: 404 });
-    t.harness.opened.length = 0;
-    sp.probeCache.clear();
-    sp.state.menu?.actions.clear();
-    sp.openMenu('sources', false);
-    await sp.startDownload(sp.SOURCE_BY_ID.get('aptoide'), sp.state.mount.ctx);
-    return {
-        row: window.document.querySelector('.pas-item[data-id="aptoide"] .pas-row-sub').textContent,
-        opened: t.harness.opened.filter(Boolean)
-    };
-};
-const listing = (store, rank, path) => ({ package: sp.state.mount.ctx.packageId, store: { name: store }, file: { vername: '1.0', path, ...(rank ? { malware: { rank } } : {}) } });
-
-test('FIXED SP-02: a TRUSTED Aptoide listing downloads directly (live shape)', async () => {
-    const r = await aptoideDownload([listing('aptoide-web', 'TRUSTED', 'https://pool.apk.aptoide.com/a/trusted.apk')]);
-    assert.match(r.row, /^Download started/);
-    assert.ok(r.opened.includes('https://pool.apk.aptoide.com/a/trusted.apk'));
-});
-
-test('FIXED SP-02: a TRUSTED listing is preferred over an earlier unverified one', async () => {
-    const r = await aptoideDownload([listing('somestore', 'WARNING', 'https://pool.apk.aptoide.com/a/repack.apk'), listing('apps', 'TRUSTED', 'https://pool.apk.aptoide.com/a/official.apk')]);
-    assert.ok(r.opened.includes('https://pool.apk.aptoide.com/a/official.apk'));
-    assert.ok(!r.opened.includes('https://pool.apk.aptoide.com/a/repack.apk'));
-});
-
-test('FIXED SP-02: an unverified-only listing is not opened; the row explains why', async () => {
-    const r = await aptoideDownload([listing('somestore', 'WARNING', 'https://pool.apk.aptoide.com/a/repack.apk')]);
-    assert.equal(r.row, "Aptoide's malware check says WARNING — check before opening");
-    assert.equal(r.opened.includes('https://pool.apk.aptoide.com/a/repack.apk'), false);
-    assert.ok(window.document.querySelector('.pas-item[data-id="aptoide"] .pas-file'), 'the file is still offered as a link');
-    const r2 = await aptoideDownload([listing('somestore', null, 'https://pool.apk.aptoide.com/a/unranked.apk')]);
-    assert.equal(r2.row, 'Aptoide hasn’t checked this file — check before opening');
-});
-
 test('SP-02 guard: other sources still use the plain host warning', async () => {
     reply = d => (d.url.includes('f-droid.org/api') ? { status: 200, text: JSON.stringify({ packageName: 'x', suggestedVersionCode: 1, packages: [{ versionName: '1', versionCode: 1 }] }) } : { status: 404 });
     sp.probeCache.clear();

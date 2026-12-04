@@ -94,7 +94,7 @@ test('back/forward: returning to A reuses A\'s finished results without new requ
     await wait(100);
     const fdroidRequests = t.requests.slice(before).filter(r => r.details.url.includes('f-droid.org/api/v1/packages/com.app.a')).length;
     assert.equal(fdroidRequests, 0);
-    assert.match(t.document.querySelector('.pas-item[data-id="fdroid"] .pas-row-sub').textContent, /^Available/);
+    assert.match(t.document.querySelector('.pas-item[data-id="fdroid"] .pas-row-sub').textContent, /^Listed/);
     t.window.close();
 });
 
@@ -238,11 +238,11 @@ test('FIXED SP-11: settings changed in two tabs are both kept', async () => {
     const b = await boot({ store, route: d => (isMorphe(d.url) ? emptyMorphe : { status: 404 }) });
     a.sp.saveSettings(s => { s.sources.apkpure = false; });
     await wait(20);
-    b.sp.saveSettings(s => { s.showMods = true; });
+    b.sp.saveSettings(s => { s.openInNewTab = false; });
     await wait(20);
     const saved = store.get('sideport-settings-v1');
     assert.equal(saved.sources.apkpure, false);
-    assert.equal(saved.showMods, true);
+    assert.equal(saved.openInNewTab, false);
     assert.equal(a.sp.getSettings().sources.apkpure, false, 'tab A sees its own change at once');
     a.window.close(); b.window.close();
 });
@@ -250,12 +250,12 @@ test('FIXED SP-11: settings changed in two tabs are both kept', async () => {
 test('SP-11 guard: quick toggles in one tab are all saved, and Reset writes the defaults', async () => {
     const store = createStore();
     const t = await boot({ store, route: d => (isMorphe(d.url) ? emptyMorphe : { status: 404 }) });
-    t.sp.saveSettings(s => { s.showMods = true; });
+    t.sp.saveSettings(s => { s.openInNewTab = false; });
     t.sp.saveSettings(s => { s.autoCheck = false; });
     t.sp.saveSettings(s => { s.sources.uptodown = false; });
     await wait(50);
     let saved = store.get('sideport-settings-v1');
-    assert.deepEqual([saved.showMods, saved.autoCheck, saved.sources.uptodown], [true, false, false]);
+    assert.deepEqual([saved.openInNewTab, saved.autoCheck, saved.sources.uptodown], [false, false, false]);
     t.sp.setSettings(JSON.parse(JSON.stringify(saved)));
     t.sp.openMenu('settings', false);
     const reset = [...t.document.querySelectorAll('.pas-footer .pas-text-btn')].find(b => b.textContent === 'Reset');
@@ -263,7 +263,7 @@ test('SP-11 guard: quick toggles in one tab are all saved, and Reset writes the 
     reset.click(); // …and resets on the second click
     await wait(50);
     saved = store.get('sideport-settings-v1');
-    assert.deepEqual([saved.showMods, saved.autoCheck, saved.sources.uptodown], [false, true, true]);
+    assert.deepEqual([saved.openInNewTab, saved.autoCheck, saved.sources.uptodown], [true, true, true]);
     t.window.close();
 });
 
@@ -272,11 +272,11 @@ test('settings switches in the menu save through the merge path', async () => {
     const t = await boot({ store, route: d => (isMorphe(d.url) ? emptyMorphe : { status: 404 }) });
     store.set('sideport-settings-v1', { ...t.sp.getSettings(), showPatches: false }); // another tab turned patches off
     t.sp.openMenu('settings', false);
-    const modsSwitch = [...t.document.querySelectorAll('.pas-switch')].find(l => l.textContent.startsWith('Show modded APK sites')).querySelector('input');
-    modsSwitch.click();
+    const tabSwitch = [...t.document.querySelectorAll('.pas-switch')].find(l => l.textContent.startsWith('Open downloads in a new tab')).querySelector('input');
+    tabSwitch.click();
     await wait(50);
     const saved = store.get('sideport-settings-v1');
-    assert.equal(saved.showMods, true);
+    assert.equal(saved.openInNewTab, false);
     assert.equal(saved.showPatches, false, "the other tab's change survives");
     t.window.close();
 });
@@ -297,11 +297,11 @@ test('FIXED SP-14: crossing 400 cache entries drops old answers, never a running
     t.sp.openMenu('sources', false);
     await wait(20);
     const ctx = t.sp.state.mount.ctx;
-    assert.equal(t.sp.probeCache.has('com.example.app|apkpure'), true);
+    assert.equal(t.sp.probeCache.has('com.example.app|fdroid'), true);
     assert.ok(t.sp.probeCache.size <= 400, `size ${t.sp.probeCache.size}`);
     assert.equal(t.sp.probeCache.has('com.old.p0|x'), false, 'oldest answer dropped');
     const queuedBefore = t.sp.probeQueue.length;
-    t.sp.getProbe(ctx, t.sp.SOURCE_BY_ID.get('apkpure')).catch(() => {});
+    t.sp.getProbe(ctx, t.sp.SOURCE_BY_ID.get('fdroid')).catch(() => {});
     assert.equal(t.sp.probeQueue.length, queuedBefore, 'no second check for the same source');
     t.window.close();
 });
@@ -316,7 +316,7 @@ test('SP-14 guard: a cache full of running checks may grow past the limit rather
     t.window.close();
 });
 
-test('FIXED SP-05: after the site recovers, reopening the menu re-checks (no Re-check needed)', async () => {
+test('CA-01 (replaces SP-05): a challenged site is paused on reopen; Re-check asks again', async () => {
     let blocked = true;
     const t = await boot({
         route: d => {
@@ -334,7 +334,10 @@ test('FIXED SP-05: after the site recovers, reopening the menu re-checks (no Re-
     await wait(100);
     const second = t.document.querySelector('.pas-item[data-id="fdroid"] .pas-row-sub').textContent;
     assert.match(first, /Cloudflare/);
-    assert.match(second, /^Available/);
+    assert.match(second, /^Paused after an error · asks again in 5 min$/);
+    t.document.querySelector('.pas-footer [title="Re-check availability"]').click();
+    await wait(100);
+    assert.match(t.document.querySelector('.pas-item[data-id="fdroid"] .pas-row-sub').textContent, /^Listed/);
     t.window.close();
 });
 
@@ -351,36 +354,34 @@ test('SP-05 guard: reopening does not re-request results that are still valid', 
 });
 
 test('FIXED N3: a download re-fetches file links older than 10 minutes', async () => {
-    let path = 'https://pool.apk.aptoide.com/x/first-signed-url.apk';
+    let code = 3;
     const t = await boot({
         route: d => {
             if (isMorphe(d.url)) return emptyMorphe;
-            if (d.url.includes('web-api.aptoide.com')) return json({ datalist: { list: [{ package: 'com.example.app', file: { vername: '1.0', path, malware: { rank: 'TRUSTED' } } }] } });
+            if (d.url.includes('f-droid.org/api')) return json({ packageName: 'com.example.app', suggestedVersionCode: code, packages: [{ versionName: `1.${code}`, versionCode: code }] });
             return { status: 404 };
         }
     });
     t.sp.openMenu('sources', false);
     await wait(100);
-    path = 'https://pool.apk.aptoide.com/x/fresh-signed-url.apk';
-    t.sp.probeCache.get('com.example.app|aptoide').settledAt -= 11 * 60e3;
-    await t.sp.startDownload(t.sp.SOURCE_BY_ID.get('aptoide'), t.sp.state.mount.ctx);
-    assert.ok(t.harness.opened.includes('https://pool.apk.aptoide.com/x/fresh-signed-url.apk'));
-    assert.ok(!t.harness.opened.includes('https://pool.apk.aptoide.com/x/first-signed-url.apk'));
+    code = 4;
+    t.sp.probeCache.get('com.example.app|fdroid').settledAt -= 11 * 60e3;
+    await t.sp.startDownload(t.sp.SOURCE_BY_ID.get('fdroid'), t.sp.state.mount.ctx);
+    assert.ok(t.harness.opened.includes('https://f-droid.org/repo/com.example.app_4.apk'));
+    assert.ok(!t.harness.opened.includes('https://f-droid.org/repo/com.example.app_3.apk'));
     t.window.close();
 });
 
 test('N3 guard: a download right after the check reuses it (no extra request)', async () => {
     const t = await boot({
-        route: d => (isMorphe(d.url) ? emptyMorphe
-            : d.url.includes('web-api.aptoide.com') ? json({ datalist: { list: [{ package: 'com.example.app', file: { vername: '1.0', path: 'https://pool.apk.aptoide.com/x/a.apk', malware: { rank: 'TRUSTED' } } }] } })
-            : { status: 404 })
+        route: d => (isMorphe(d.url) ? emptyMorphe : d.url.includes('f-droid.org/api') ? fdroidOk('com.example.app') : { status: 404 })
     });
     t.sp.openMenu('sources', false);
     await wait(100);
     const before = t.requests.length;
-    await t.sp.startDownload(t.sp.SOURCE_BY_ID.get('aptoide'), t.sp.state.mount.ctx);
+    await t.sp.startDownload(t.sp.SOURCE_BY_ID.get('fdroid'), t.sp.state.mount.ctx);
     assert.equal(t.requests.length - before, 0);
-    assert.ok(t.harness.opened.includes('https://pool.apk.aptoide.com/x/a.apk'));
+    assert.ok(t.harness.opened.includes('https://f-droid.org/repo/com.example.app_3.apk'));
     t.window.close();
 });
 
@@ -416,7 +417,7 @@ test('SP-23: after the checks finish, one screen-reader summary is announced', a
     t.sp.openMenu('sources', false);
     await wait(200);
     const live = t.document.querySelector('.pas-menu [role="status"]');
-    assert.equal(live.textContent, 'Availability checked: 1 available, 5 not found, 2 couldn’t be checked.');
+    assert.equal(live.textContent, 'Availability checked: 1 listed, 2 not found.');
     t.window.close();
 });
 
