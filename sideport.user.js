@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Sideport
 // @namespace    https://github.com/heval99/sideport
-// @version      1.2.1
-// @description  Get any Google Play app as an APK: direct downloads from 6 sources, APK stores, Morphe patches, open-source alternatives and opt-in mod sites — one button on every app page.
+// @version      1.3.0
+// @description  Get any Google Play app as an APK: direct downloads, APK stores and mirrors, Morphe patches and open-source alternatives — one button on every app page.
 // @author       heval99
 // @license      PolyForm-Noncommercial-1.0.0
 // @homepageURL  https://github.com/heval99/sideport
@@ -22,11 +22,8 @@
 // @grant        GM.info
 // @connect      apkpure.com
 // @connect      winudf.com
-// @connect      apkcombo.com
-// @connect      web-api.aptoide.com
 // @connect      f-droid.org
 // @connect      apt.izzysoft.de
-// @connect      en.uptodown.com
 // @connect      morphe-patches.software
 // @connect      raw.githubusercontent.com
 // ==/UserScript==
@@ -59,6 +56,16 @@
     const MISSING_RESULT_TTL_MS = 10 * 60 * 1000;   // "not found" answers are re-checked after this
     const OK_RESULT_TTL_MS = 30 * 60 * 1000;        // "available" answers (and their versions) are re-checked after this
     const DOWNLOAD_FRESH_MS = 10 * 60 * 1000;       // older file links are fetched again before a download uses them
+    // Some managers ignore `timeout` (Tampermonkey documents that `anonymous` switches it to fetch mode, where the
+    // timeout doesn't apply on Chrome), so Sideport gives up on a request itself this long after its timeout.
+    const WATCHDOG_MARGIN_MS = 2000;
+    // After a failed check, a site isn't asked again in the background for a while (a click or Re-check still asks):
+    const BACKOFF_CHALLENGE_MS = 5 * 60 * 1000;     // a Cloudflare check
+    const BACKOFF_DENIED_MS = 60 * 60 * 1000;       // 401 / 403
+    const BACKOFF_RATE_MS = 10 * 60 * 1000;         // 429 / 503 without a usable Retry-After
+    const BACKOFF_BASE_MS = 2 * 60 * 1000;          // anything else: doubles with each failure in a row…
+    const BACKOFF_TRANSIENT_MAX_MS = 30 * 60 * 1000; // …up to this
+    const BACKOFF_MAX_MS = 60 * 60 * 1000;          // and no pause (Retry-After included) is longer than this
     const SETTINGS_KEY = 'sideport-settings-v1';
     // The version suffix changes whenever the stored summary's shape changes. A 304 from Morphe keeps the stored
     // summary, so without a new key an update to how it is built would never reach existing installs.
@@ -72,6 +79,8 @@
     const PATCH_INDEX_TIMEOUT_MS = 45000;
     const MAX_RESPONSE_CHARS = 5 * 1024 * 1024;        // largest source answer accepted (the biggest real one is ~1 MB)
     const MAX_PATCH_INDEX_CHARS = 25 * 1024 * 1024;    // Morphe's community index is ~6.6 MB today (Dec 2026)
+    const MAX_PATCH_APPS = 20000;                      // apps kept per part of the index (about 2,000 today)
+    const MAX_BUNDLES_PER_APP = 200;                   // community bundles kept per app
     const MORPHE_BUNDLES_URL = 'https://morphe-patches.software/data/bundles.json';
     const MORPHE_OFFICIAL_URL = 'https://raw.githubusercontent.com/MorpheApp/morphe-patches/main/patches-list.json';
     const MORPHE_OFFICIAL_PAGE = 'https://morphe.software/';
@@ -85,51 +94,48 @@
     const RECOMMENDED_BUNDLES = ['crimera/piko', 'SysAdminDoc/*', 'jasonwu1994/Gboard-patches', 'heval99/Heval-Morphe-Patches'];
     const AUTHOR_PATCHES_URL = 'https://github.com/heval99/Heval-Morphe-Patches';
     const SVG_NS = 'http://www.w3.org/2000/svg';
-    // A dotted version, but not a file size ("60.2 MB") or a minimum Android version ("Android 5.0+").
-    const VERSION_RE = /(?<!Android\s?)(?<![\d.])\d+(?:\.\d+){1,4}(?![\d.])(?!\s*(?:[KMG]i?B|%|\+))/i;
+
+    // Settings text for "Check availability automatically": what it sends, and to whom.
+    const AUTO_CHECK_NOTE = 'When the menu opens, asks F-Droid and IzzyOnDroid (which also serves the Guardian Project and archive repos) '
+        + 'whether they list the app, so those sites see its package ID, your IP address and the time. Off: they are only contacted when you click them.';
+    // Sideport reads what a site lists; it can't see inside the file the site serves.
+    const HONESTY_NOTE = 'Sideport checks what each site lists, not the files themselves.';
 
     const GROUPS = {
         direct: { label: 'Direct download' },
         stores: { label: 'Stores & mirrors' },
         patches: { label: 'Morphe patches' },
-        alternatives: { label: 'Open-source alternatives' },
-        mods: {
-            label: 'Modded APKs',
-            warning: 'Unverified, repackaged files. Several of these sites are flagged for adware or malware — scan anything before installing.'
-        }
+        alternatives: { label: 'Open-source alternatives' }
     };
 
+    // When Sideport asks a source whether it lists the app (`check`):
+    //   'auto'  — when the menu opens (if "Check availability automatically" is on), without cookies;
+    //   'click' — only when the row is clicked, with the site's cookies (a passed Cloudflare check may be needed);
+    //   none    — never: a `resolve` row opens the file link directly, a `url` row opens the site.
+    // Background lookups only go to repos whose rules allow them (F-Droid, IzzyOnDroid). APKPure's robots.txt
+    // disallows automated lookups of its download links, and APKCombo's and Aptoide's lookups no longer work, so
+    // those rows act on a click. Direct-group rows are hidden for paid apps, link rows included.
     const SOURCES = [
-        // Direct: fetched in the background, then the file itself is opened.
         {
-            id: 'apkpure', group: 'direct', label: 'APKPure', color: '#24cd77', hint: 'Latest APK',
+            id: 'apkpure', group: 'direct', label: 'APKPure', color: '#24cd77', hint: 'Site’s latest APK · not checked in advance',
             hosts: ['apkpure.com', 'winudf.com'],
             page: ctx => `https://apkpure.com/search?q=${ctx.encodedPackageId}`,
-            probe: ctx => probeApkPure(ctx, 'APK'),
-            resolve: async ctx => ({ files: [{ url: apkPureDirectUrl(ctx, 'APK'), label: 'APK · latest' }] })
+            resolve: async ctx => ({ files: [{ url: apkPureDirectUrl(ctx, 'APK'), label: 'APK · site’s latest' }] })
         },
         {
-            id: 'apkpure-xapk', group: 'direct', label: 'APKPure XAPK', color: '#1fa463', hint: 'Split bundle · needs an XAPK installer',
-            hosts: ['apkpure.com', 'winudf.com'],
+            id: 'apkpure-xapk', group: 'direct', label: 'APKPure XAPK', color: '#1fa463', hint: 'Needs an XAPK installer · checked on click',
+            hosts: ['apkpure.com', 'winudf.com'], check: 'click', cookies: true, checkHost: 'd.apkpure.com',
             page: ctx => `https://apkpure.com/search?q=${ctx.encodedPackageId}`,
             probe: ctx => probeApkPure(ctx, 'XAPK'),
-            resolve: async ctx => ({ files: [{ url: apkPureDirectUrl(ctx, 'XAPK'), label: 'XAPK · latest' }] })
+            resolve: async ctx => ({ files: [{ url: apkPureDirectUrl(ctx, 'XAPK'), label: 'XAPK · site’s latest' }] })
         },
         {
-            id: 'apkcombo', group: 'direct', label: 'APKCombo', color: '#00875f', hint: 'APK & XAPK variants',
-            // Files on Cloudflare R2 (a storage service shared by many sites) are trusted only when APKCombo's own
-            // /r2?u= link pointed there (see listApkComboVariants), not because of the domain alone.
-            hosts: ['apkcombo.com', 'apkcombo.app'], offersVariants: true,
-            page: ctx => `https://apkcombo.com/genericApp/${ctx.encodedPackageId}/download/apk`,
-            probe: probeApkCombo,
-            resolve: resolveApkCombo
+            id: 'apkcombo', group: 'direct', label: 'APKCombo', color: '#00875f', hint: 'APK & XAPK variants · opens the site',
+            url: ctx => `https://apkcombo.com/genericApp/${ctx.encodedPackageId}/download/apk`
         },
         {
-            id: 'aptoide', group: 'direct', label: 'Aptoide', color: '#fe6446', hint: 'APK, splits & OBB',
-            hosts: ['aptoide.com'],
-            page: ctx => `https://en.aptoide.com/search?query=${ctx.encodedPackageId}&type=apps`,
-            probe: probeAptoide,
-            resolve: async (ctx, data) => ({ files: (data || (await probeAptoide(ctx)).data).files, kind: 'parts' })
+            id: 'aptoide', group: 'direct', label: 'Aptoide', color: '#fe6446', hint: 'Opens the site · check its malware rank there',
+            url: ctx => `https://en.aptoide.com/search?query=${ctx.encodedPackageId}&type=apps`
         },
         fdroidRepoSource({
             id: 'fdroid', label: 'F-Droid', color: '#1976d2',
@@ -147,7 +153,7 @@
         }),
         izzyRepoSource({
             id: 'guardian', label: 'Guardian Project', color: '#6a3d9a', repo: 'guardian',
-            hint: 'Official builds of privacy apps (Signal, Orbot\u2026)',
+            hint: 'Repo of privacy apps (Signal, Orbot\u2026)',
             // The repo serves files from GitLab Pages, its own GitHub repo and its own S3 bucket (Signal) — path
             // prefixes, not all of raw.githubusercontent.com or S3. Path-prefix entries match the host exactly.
             hosts: ['guardianproject.info', 'guardianproject.gitlab.io', 'raw.githubusercontent.com/guardianproject/',
@@ -160,24 +166,10 @@
 
         // Stores & mirrors: plain links to the site's own page.
         { id: 'apkmirror', group: 'stores', label: 'APKMirror', color: '#ff8b14', hint: 'Search by package ID', url: ctx => `https://www.apkmirror.com/?post_type=app_release&searchtype=apk&s=${ctx.encodedPackageId}` },
-        {
-            id: 'uptodown', group: 'stores', label: 'Uptodown', color: '#4a6cf7', hint: 'Original APKs',
-            url: ctx => `https://en.uptodown.com/android/search?query=${ctx.encodedPackageId}`,
-            probe: probeUptodown
-        },
+        { id: 'uptodown', group: 'stores', label: 'Uptodown', color: '#4a6cf7', hint: 'Search by package ID', url: ctx => `https://en.uptodown.com/android/search?query=${ctx.encodedPackageId}` },
         { id: 'evozi', group: 'stores', label: 'Evozi APK Downloader', color: '#009688', hint: 'Generates a download from Google Play', url: ctx => `https://apps.evozi.com/apk-downloader/?packagename=${ctx.encodedPackageId}` },
         { id: 'apkfab', group: 'stores', label: 'APKFab', color: '#1a73e8', hint: 'Search by package ID', url: ctx => `https://apkfab.com/search?q=${ctx.encodedPackageId}` },
-        { id: 'github', group: 'stores', label: 'GitHub', color: '#6e7681', hint: 'Repositories mentioning the package', defaultOn: false, url: ctx => `https://github.com/search?q=${ctx.encodedPackageId}&type=repositories` },
-
-        // Mods: opt-in, search links only — nothing is fetched or downloaded from these sites.
-        { id: 'liteapks', group: 'mods', label: 'LiteAPKs', color: '#9b1c1c', hint: searchHint, url: ctx => `https://liteapks.com/?s=${encodeURIComponent(ctx.searchName)}` },
-        { id: 'modyolo', group: 'mods', label: 'ModYolo', color: '#e65100', hint: searchHint, url: ctx => `https://modyolo.com/?s=${encodeURIComponent(ctx.searchName)}` },
-        { id: 'an1', group: 'mods', label: 'AN1', color: '#2e7d32', hint: searchHint, url: ctx => `https://an1.com/?do=search&subaction=search&story=${encodeURIComponent(ctx.searchName)}` },
-        { id: 'moddroid', group: 'mods', label: 'MODDROID', color: '#6a1b9a', hint: searchHint, url: ctx => `https://moddroid.com/?s=${encodeURIComponent(ctx.searchName)}` },
-        { id: 'apkdone', group: 'mods', label: 'APKDone', color: '#00838f', hint: searchHint, url: ctx => `https://apkdone.com/search/?q=${encodeURIComponent(ctx.searchName)}` },
-        { id: 'getmodsapk', group: 'mods', label: 'GetModsAPK', color: '#ad1457', hint: searchHint, url: ctx => `https://getmodsapk.com/search?query=${encodeURIComponent(ctx.searchName)}` },
-        { id: '5play', group: 'mods', label: '5Play', color: '#283593', hint: searchHint, url: ctx => `https://5play.org/index.php?do=search&subaction=search&story=${encodeURIComponent(ctx.searchName)}` },
-        { id: 'apkvision', group: 'mods', label: 'ApkVision', color: '#5d4037', hint: searchHint, defaultOn: false, url: ctx => `https://apkvision.org/?s=${encodeURIComponent(ctx.searchName)}` }
+        { id: 'github', group: 'stores', label: 'GitHub', color: '#6e7681', hint: 'Repositories mentioning the package', defaultOn: false, url: ctx => `https://github.com/search?q=${ctx.encodedPackageId}&type=repositories` }
     ];
     const SOURCE_BY_ID = new Map(SOURCES.map(source => [source.id, source]));
 
@@ -196,15 +188,33 @@
         close: 'M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z',
         settings: 'M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.48.48 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.48.48 0 0 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z',
         refresh: 'M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z',
-        warning: 'M1 21h22L12 2 1 21zm12-3h-2v-2h2v2zm0-4h-2v-4h2v4z',
         back: 'M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z',
         extension: 'M20.5 11H19V7a2 2 0 0 0-2-2h-4V3.5a2.5 2.5 0 0 0-5 0V5H4a2 2 0 0 0-1.99 2v3.8H3.5a2.7 2.7 0 0 1 0 5.4H2V20a2 2 0 0 0 2 2h3.8v-1.5a2.7 2.7 0 0 1 5.4 0V22H17a2 2 0 0 0 2-2v-4h1.5a2.5 2.5 0 0 0 0-5z',
         heart: 'M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z'
     };
 
-    /** A source could not deliver; `message` is short enough to show in a menu row. */
+    /**
+     * A source could not deliver; `message` is short enough to show in a menu row. `kind` decides how long the
+     * site is left alone afterwards: challenge, denied, rate, server, timeout, network, manager or other.
+     */
     class SourceFailure extends Error {
+        constructor(message, { kind = 'other', retryAfterMs = null } = {}) {
+            super(message);
+            this.kind = kind;
+            this.retryAfterMs = retryAfterMs;
+        }
+
         get name() { return 'SourceFailure'; }
+    }
+
+    /** The site failed recently, so the background check was skipped (see hostBackoff). */
+    class Paused extends SourceFailure {
+        constructor(until) {
+            super('Paused after an error');
+            this.until = until;
+        }
+
+        get name() { return 'Paused'; }
     }
 
     /** The source answered, but doesn't carry this app. */
@@ -242,6 +252,8 @@
     const probeCache = new Map();
     const probeQueue = [];
     const inflightRequests = new Set();   // page-bound requests that teardown() cancels
+    const hostBackoff = new Map();        // host → { until, strikes }: no background checks there until `until`
+    const hostQueues = new Map();         // host → tail of its queue: one check at a time per site
     const recentFailures = [];            // last few source errors, for "Copy diagnostics"
     let activeProbes = 0;
     let settings = defaultSettings();
@@ -516,7 +528,6 @@
 
     function defaultSettings() {
         return {
-            showMods: false,
             showPatches: true,
             autoCheck: true,
             openInNewTab: true,
@@ -541,7 +552,6 @@
             if (typeof saved.sources?.[id] === 'boolean') sources[id] = saved.sources[id];
         }
         return {
-            showMods: typeof saved.showMods === 'boolean' ? saved.showMods : defaults.showMods,
             showPatches: typeof saved.showPatches === 'boolean' ? saved.showPatches : defaults.showPatches,
             autoCheck: typeof saved.autoCheck === 'boolean' ? saved.autoCheck : defaults.autoCheck,
             openInNewTab: typeof saved.openInNewTab === 'boolean' ? saved.openInNewTab : defaults.openInNewTab,
@@ -583,19 +593,7 @@
     // App name and price can render after the button is mounted, so re-read them whenever the menu opens.
     function refreshContext(ctx, widget) {
         ctx.appName = readAppName(widget) || ctx.appName || ctx.packageId;
-        ctx.searchName = modSearchName(ctx.appName, ctx.packageId);
         ctx.isFree = !isPaidApp(widget, ctx.packageId);
-    }
-
-    // Mod sites are English and search by name. Play shows translated names on other languages' pages, so a
-    // non-Latin name falls back to a readable part of the package id (com.spotify.music -> "spotify").
-    function modSearchName(appName, packageId) {
-        const shortName = appName.split(/\s[-–—|:]\s|:\s/)[0].trim() || appName;
-        if (/^[\p{Script=Latin}\p{N}\p{P}\p{Zs}+&']+$/u.test(shortName)) return shortName;
-        // The last meaningful segment names the app (com.google.android.apps.maps -> "maps").
-        const generic = new Set(['android', 'app', 'apps', 'mobile', 'client', 'free', 'pro', 'lite', 'main', 'messenger', 'music', 'results']);
-        const parts = packageId.split('.').slice(1).filter(part => !generic.has(part.toLowerCase()));
-        return parts[parts.length - 1] || shortName;
     }
 
     const PACKAGE_ID_PATTERN =/^[A-Za-z]\w*(?:\.\w+)+$/;
@@ -725,10 +723,6 @@
         return null;
     }
 
-    function searchHint(ctx) {
-        return `Search “${ctx.searchName}”`;
-    }
-
     // ---------------------------------------------------------------- menu
 
     function ensureMenu() {
@@ -825,7 +819,8 @@
             menu.root.focus({ preventScroll: true });
         }
         if (view !== 'settings' && settings.autoCheck) runProbes(mount.ctx);
-        if (settings.showPatches) getPatchIndex(mount.ctx.packageId); // revalidates if due; updates arrive via onPatchIndexUpdated
+        // Revalidates if due; updates arrive via onPatchIndexUpdated.
+        if (settings.showPatches) getPatchIndex(mount.ctx.packageId).catch(error => console.warn(`${LOG_PREFIX} Patch list check failed`, error));
     }
 
     function closeMenu(returnFocus) {
@@ -899,13 +894,14 @@
 
         const sections = [];
         if (!ctx.isFree) {
-            sections.push(buildSection('direct', [], 'This is a paid app, so direct downloads and mod sites are hidden.'));
+            sections.push(buildSection('direct', [], 'This is a paid app, so direct downloads are hidden.'));
         } else {
             const direct = enabledSources('direct')
                 .map(source => ({ source, missing: getCachedProbe(ctx, source)?.state === 'missing' }))
                 .sort((a, b) => a.missing - b.missing)
-                .map(({ source }) => buildDirectRow(source, ctx));
-            if (direct.length) sections.push(buildSection('direct', direct));
+                .map(({ source }) => (source.resolve ? buildDirectRow(source, ctx) : buildLinkRow(source, ctx)))
+                .filter(Boolean);
+            if (direct.length) sections.push(buildSection('direct', direct, HONESTY_NOTE));
         }
 
         const stores = enabledSources('stores').map(source => buildLinkRow(source, ctx)).filter(Boolean);
@@ -917,17 +913,12 @@
         const alternatives = (ALTERNATIVES[ctx.packageId] || []).map(item => buildLinkRow(item, ctx)).filter(Boolean);
         if (alternatives.length) sections.push(buildSection('alternatives', alternatives));
 
-        if (settings.showMods && ctx.isFree) {
-            const mods = enabledSources('mods').map(source => buildLinkRow(source, ctx)).filter(Boolean);
-            if (mods.length) sections.push(buildSection('mods', mods));
-        }
-
         const hasRows = sections.some(section => section.querySelector('.pas-item'));
         const empty = hasRows ? null : el('p', { className: 'pas-empty', text: 'All sources are turned off. Open Settings to turn some on.' });
         const noMatch = el('p', { className: 'pas-empty pas-no-match', hidden: true, text: 'No sources match your filter.' });
         menu.body.replaceChildren(...sections, empty || '', noMatch);
 
-        const hasProbes = [...(ctx.isFree ? enabledSources('direct') : []), ...enabledSources('stores')].some(source => source.probe);
+        const hasProbes = autoCheckedSources(ctx).length > 0;
         menu.footer.replaceChildren(
             el('div', { className: 'pas-footer-group' },
                 el('button', { type: 'button', className: 'pas-text-btn', onClick: () => renderSettingsView(true) }, icon('settings'), 'Settings'),
@@ -940,50 +931,32 @@
         const group = GROUPS[groupId];
         return el('section', { className: 'pas-section', 'aria-label': group.label, dataset: { group: groupId } },
             el('h3', { className: 'pas-section-title', text: group.label }),
-            group.warning ? el('p', { className: 'pas-warning', role: 'note' }, icon('warning'), el('span', { text: group.warning })) : null,
             note ? el('p', { className: 'pas-note', text: note }) : null,
             rows.length ? el('ul', { className: 'pas-list', role: 'list' }, rows) : null);
     }
 
-    // Link rows open the source's site. Sources with a probe (e.g. Uptodown) also show availability and, once
-    // found, link straight to the app's page instead of a search.
+    // Link rows open the source's site (stores, link-only direct sources, Morphe bundles, alternatives). They are
+    // never checked in advance: only download rows have a check (see SOURCES).
     function buildLinkRow(source, ctx) {
-        const probe = source.probe ? getCachedProbe(ctx, source) : null;
-        const url = safeHttpsUrl(probe?.state === 'ok' && probe.pageUrl)
-            || safeHttpsUrl(typeof source.url === 'function' ? source.url(ctx) : source.url);
+        const url = safeHttpsUrl(typeof source.url === 'function' ? source.url(ctx) : source.url);
         if (!url) return null;
         const hint = typeof source.hint === 'function' ? source.hint(ctx) : source.hint;
-        const badge = source.badge || (source.group === 'mods' ? 'Mod' : 'Link');
-        let sub = hint || safeHost(url);
-        let tone = '';
-        if (probe?.state === 'ok') {
-            sub = probe.version ? `Available \u00b7 ${displayVersion(probe.version)}` : 'Available \u00b7 opens the app page';
-            tone = 'ok';
-        } else if (probe?.state === 'missing') {
-            sub = 'Not found on this source';
-        } else if (probe?.state === 'loading') {
-            sub = 'Checking\u2026';
-        } else if (probe?.state === 'unknown') {
-            sub = 'Couldn\u2019t check \u00b7 opens search';
-        }
+        const sub = hint || safeHost(url);
         const link = el('a', {
             className: 'pas-row', href: url, target: '_blank', rel: 'noopener noreferrer', tabindex: '-1', title: `${source.label} · ${sub}`,
-            'aria-busy': probe?.state === 'loading' ? 'true' : null,
             onClick: () => closeMenu(false)
         },
         dot(source.color),
         el('span', { className: 'pas-row-text' },
             el('span', { className: 'pas-row-label', text: source.label }),
-            el('span', { className: 'pas-row-sub', text: sub, dataset: tone ? { tone } : {} })),
+            el('span', { className: 'pas-row-sub', text: sub })),
         // Badges are visual labels; screen readers already get the row's name and status.
-        el('span', { className: `pas-badge${source.badgeClass ? ` ${source.badgeClass}` : ''}`, text: badge, 'aria-hidden': 'true' }),
+        el('span', { className: `pas-badge${source.badgeClass ? ` ${source.badgeClass}` : ''}`, text: source.badge || 'Link', 'aria-hidden': 'true' }),
         icon('open'));
-        const item = el('li', {
-            className: `pas-item${probe?.state === 'missing' ? ' is-missing' : ''}`,
+        return el('li', {
+            className: 'pas-item',
             dataset: { id: source.id, filter: filterKey(`${source.label} ${hint || ''} ${safeHost(url)}`) }
         }, link);
-        if (source.probe && state.menu) state.menu.rows.set(source.id, item);
-        return item;
     }
 
     function buildDirectRow(source, ctx) {
@@ -993,12 +966,16 @@
         let sub = source.hint;
         let tone = '';
         if (probe?.state === 'ok') {
-            sub = probe.version ? `Available · ${displayVersion(probe.version)}` : 'Available';
+            sub = probe.version ? `Listed · ${displayVersion(probe.version)}` : 'Listed';
             tone = 'ok';
         } else if (probe?.state === 'missing') {
             sub = 'Not found on this source';
         } else if (probe?.state === 'unknown') {
             sub = `Couldn’t check · ${probe.message}`;
+        } else if (probe?.state === 'blocked') {
+            // The site failed a moment ago; it isn't asked again in the background until the pause ends.
+            sub = `Paused after an error · asks again in ${minutesUntil(probe.until)} min`;
+            tone = 'warn';
         } else if (probe?.state === 'loading') {
             sub = 'Checking…';
         }
@@ -1060,7 +1037,7 @@
             : null;
         const wasCurrent = item.querySelector('.pas-row')?.tabIndex === 0;
         const source = SOURCE_BY_ID.get(sourceId);
-        const fresh = source.group === 'direct' ? buildDirectRow(source, ctx) : buildLinkRow(source, ctx);
+        const fresh = source.resolve ? buildDirectRow(source, ctx) : buildLinkRow(source, ctx);
         if (!fresh) return;
         fresh.hidden = item.hidden;
         item.replaceWith(fresh);
@@ -1105,6 +1082,8 @@
         for (const [sourceId, action] of [...state.menu.actions]) {
             if (!action.busy) state.menu.actions.delete(sourceId);
         }
+        // Re-check is the user asking again, so paused sites are asked too.
+        autoCheckedSources(ctx).forEach(source => clearBackoff(source.checkHost));
         renderSourcesView();
         runProbes(ctx);
     }
@@ -1125,14 +1104,13 @@
         };
         const general = el('section', { className: 'pas-section', 'aria-label': 'General' },
             el('h3', { className: 'pas-section-title', text: 'General' }),
-            switchRow('Show modded APK sites', 'Unverified repackaged apps. Off by default.', settings.showMods, update((s, v) => { s.showMods = v; })),
             switchRow('Show Morphe patches', 'Badge and menu section when patches exist for the app.', settings.showPatches,
                 update((s, v) => { s.showPatches = v; }, syncPatchChip)),
             el('p', { className: 'pas-note pas-patch-status', role: 'status', text: patchStatusText() }),
-            switchRow('Check availability automatically', 'Asks direct-download sources in the background when the menu opens.', settings.autoCheck, update((s, v) => { s.autoCheck = v; })),
+            switchRow('Check availability automatically', AUTO_CHECK_NOTE, settings.autoCheck, update((s, v) => { s.autoCheck = v; })),
             switchRow('Open downloads in a new tab', 'When off, downloads start from this tab.', settings.openInNewTab, update((s, v) => { s.openInNewTab = v; })));
 
-        const groups = ['direct', 'stores', 'mods'].map(groupId => el('section', { className: 'pas-section', 'aria-label': GROUPS[groupId].label },
+        const groups = ['direct', 'stores'].map(groupId => el('section', { className: 'pas-section', 'aria-label': GROUPS[groupId].label },
             el('h3', { className: 'pas-section-title', text: GROUPS[groupId].label }),
             SOURCES.filter(source => source.group === groupId).map(source => switchRow(
                 source.label,
@@ -1335,13 +1313,11 @@
         }
 
         // Open the tab now, while we still have the user's click; popup blockers reject window.open after awaits.
-        // Skipped when the source is already known to offer several variants, since the user picks from a list.
-        const expectChoice = source.offersVariants && (cached?.result.data?.files?.length || 0) > 1;
-        const pendingTab = settings.openInNewTab && !expectChoice ? openPendingTab(source.label) : null;
+        const pendingTab = settings.openInNewTab ? openPendingTab(source.label) : null;
         setAction(source.id, { busy: true, text: 'Finding the download…' });
         try {
             // Signed download links expire, so file lists older than DOWNLOAD_FRESH_MS are fetched again.
-            const probe = source.probe ? await getProbe(ctx, source, { maxOkAge: DOWNLOAD_FRESH_MS }) : null;
+            const probe = source.probe ? await getProbe(ctx, source, { maxOkAge: DOWNLOAD_FRESH_MS, userAction: true }) : null;
             if (probe?.state === 'missing') throw new NotListed();
             const result = await source.resolve(ctx, probe?.state === 'ok' ? probe.data : null);
             assertCurrent(ctx);
@@ -1350,17 +1326,15 @@
             const files = (result.files || [])
                 .map(file => ({ ...file, url: safeHttpsUrl(file.url) }))
                 .filter(file => file.url)
-                .map(file => ({ ...file, trusted: !file.warning && (file.viaSource === true || isAllowedHost(file.url, source.hosts)) }));
+                .map(file => ({ ...file, trusted: !file.warning && isAllowedHost(file.url, source.hosts) }));
             if (!files.length) throw new SourceFailure('No download found');
             const allTrusted = files.every(file => file.trusted);
-            // A source's own warning (e.g. Aptoide's malware rank) explains itself better than the host check.
+            // A source's own warning about a file explains itself better than the host check.
             const warning = files.find(file => file.warning)?.warning || 'Unrecognised download host';
 
-            if (!allTrusted || (result.kind === 'choice' && files.length > 1)) {
+            if (!allTrusted) {
                 pendingTab?.close();
-                setAction(source.id, allTrusted
-                    ? { text: `${files.length} files — pick one below`, files, filesIntro: 'Variants (APK / XAPK / architecture):' }
-                    : { text: `${warning} — check before opening`, tone: 'warn', files });
+                setAction(source.id, { text: `${warning} — check before opening`, tone: 'warn', files });
                 return;
             }
 
@@ -1370,8 +1344,8 @@
             }
             const version = probe?.version ? ` · ${displayVersion(probe.version)}` : '';
             setAction(source.id, files.length > 1
-                ? { text: `Started ${files[0].label} — ${files.length - 1} more below`, tone: 'ok', files, filesIntro: 'All parts are needed to install (use a split-APK installer):' }
-                : { text: `Download started${version}`, tone: 'ok' });
+                ? { text: `Opened ${files[0].label} — ${files.length - 1} more below`, tone: 'ok', files, filesIntro: 'All parts are needed to install (use a split-APK installer):' }
+                : { text: `Opened the download${version}`, tone: 'ok' });
         } catch (error) {
             pendingTab?.close();
             if (error instanceof PageChanged) {
@@ -1453,15 +1427,17 @@
         const { state: status } = entry.result;
         const age = Date.now() - entry.settledAt;
         if (status === 'loading') return entry.sessionId === ctx.sessionId;
-        if (status === 'unknown') return false;
+        if (status === 'unknown' || status === 'blocked') return false;
         if (status === 'missing') return age < MISSING_RESULT_TTL_MS;
         return age < maxOkAge;
     }
 
-    function getProbe(ctx, source, { maxOkAge } = {}) {
+    // `userAction`: the user clicked the row, so a paused site is asked anyway (and un-paused if it answers).
+    function getProbe(ctx, source, { maxOkAge, userAction = false } = {}) {
         const key = probeKey(ctx, source);
         const entry = probeCache.get(key);
         if (isReusable(entry, ctx, { maxOkAge })) return entry.promise;
+        const host = source.checkHost;
 
         // Bounded by dropping the oldest finished answers; a check that's still running is never dropped (that would
         // let the next caller start the same request again).
@@ -1471,12 +1447,26 @@
             if (old.result.state !== 'loading') probeCache.delete(oldKey);
         }
         const fresh = { result: { state: 'loading' }, sessionId: ctx.sessionId, settledAt: 0 };
-        fresh.promise = withProbeSlot(() => source.probe(ctx))
+        // The pause is checked once the site's queue reaches this check, so checks queued behind a failing one
+        // don't go out either.
+        fresh.promise = withHostQueue(host, () => {
+            const pause = userAction ? null : activeBackoff(host);
+            if (pause) throw new Paused(pause.until);
+            return withProbeSlot(() => source.probe(ctx));
+        })
             .then(
-                result => ({ state: 'ok', ...result }),
+                result => {
+                    clearBackoff(host);
+                    return { state: 'ok', ...result };
+                },
                 error => {
                     if (error instanceof PageChanged) throw error;
-                    if (error instanceof NotListed) return { state: 'missing' };
+                    if (error instanceof Paused) return { state: 'blocked', until: error.until };
+                    if (error instanceof NotListed) {
+                        clearBackoff(host);
+                        return { state: 'missing' };
+                    }
+                    recordBackoff(host, error);
                     rememberFailure(`${source.label} (check)`, error);
                     return { state: 'unknown', message: failureText(error) };
                 })
@@ -1495,9 +1485,14 @@
     }
 
     // Store lookups are harmless for paid apps too; direct-download checks only run for free apps.
+    // Only 'auto' sources are asked in the background; 'click' ones wait for the user.
+    function autoCheckedSources(ctx) {
+        return [...(ctx.isFree ? enabledSources('direct') : []), ...enabledSources('stores')]
+            .filter(source => source.probe && source.check === 'auto');
+    }
+
     function runProbes(ctx) {
-        const checks = [...(ctx.isFree ? enabledSources('direct') : []), ...enabledSources('stores')]
-            .filter(source => source.probe)
+        const checks = autoCheckedSources(ctx)
             .map(source => getProbe(ctx, source).then(result => result.state, () => null));
         Promise.all(checks).then(states => announceResults(ctx, states));
     }
@@ -1508,10 +1503,43 @@
         const menu = state.menu;
         if (!states.length || states.includes(null) || !menu?.open || menu.view !== 'sources' || state.mount?.ctx.packageId !== ctx.packageId) return;
         const count = status => states.filter(value => value === status).length;
-        const parts = [[count('ok'), 'available'], [count('missing'), 'not found'], [count('unknown'), 'couldn’t be checked']]
+        const parts = [[count('ok'), 'listed'], [count('missing'), 'not found'], [count('unknown'), 'couldn’t be checked'], [count('blocked'), 'paused']]
             .filter(([number]) => number)
             .map(([number, text]) => `${number} ${text}`);
         menu.live.textContent = `Availability checked: ${parts.join(', ')}.`;
+    }
+
+    // One check at a time per site: IzzyOnDroid's host serves three sources (IzzyOnDroid, Guardian, the archive).
+    function withHostQueue(host, task) {
+        const run = (hostQueues.get(host) || Promise.resolve()).then(task);
+        const tail = run.then(() => {}, () => {});
+        hostQueues.set(host, tail);
+        tail.then(() => {
+            if (hostQueues.get(host) === tail) hostQueues.delete(host);
+        });
+        return run;
+    }
+
+    function activeBackoff(host) {
+        const pause = hostBackoff.get(host);
+        return pause && pause.until > Date.now() ? pause : null;
+    }
+
+    function clearBackoff(host) {
+        hostBackoff.delete(host);
+    }
+
+    // How long to leave a site alone after `error`: what the site asked for (Retry-After) when it said "too many
+    // requests", fixed pauses for challenges and refusals, and a doubling pause for anything else.
+    function recordBackoff(host, error) {
+        if (!host || !(error instanceof SourceFailure)) return;
+        const strikes = (hostBackoff.get(host)?.strikes || 0) + 1;
+        let delay;
+        if (error.kind === 'challenge') delay = BACKOFF_CHALLENGE_MS;
+        else if (error.kind === 'denied') delay = BACKOFF_DENIED_MS;
+        else if (error.kind === 'rate') delay = error.retryAfterMs ?? BACKOFF_RATE_MS;
+        else delay = Math.min(BACKOFF_BASE_MS * 2 ** (strikes - 1), BACKOFF_TRANSIENT_MAX_MS);
+        hostBackoff.set(host, { until: Date.now() + Math.min(Math.max(delay, 0), BACKOFF_MAX_MS), strikes });
     }
 
     function withProbeSlot(task) {
@@ -1538,7 +1566,8 @@
 
     // HEAD follows the redirect to winudf.com without downloading the file.
     async function probeApkPure(ctx, variant) {
-        const result = await gmFetch(apkPureDirectUrl(ctx, variant), ctx, { method: 'HEAD' });
+        // Only checked on a click, and with the site's cookies: a Cloudflare check the user passed may be needed.
+        const result = await gmFetch(apkPureDirectUrl(ctx, variant), ctx, { method: 'HEAD', anonymous: false });
         const finalUrl = tryParseUrl(result.finalUrl);
         if (finalUrl && hostMatches(finalUrl.hostname, ['winudf.com'])) {
             expectSuccess(result);
@@ -1550,88 +1579,6 @@
         }
         expectSuccess(result);
         throw new SourceFailure('No download redirect');
-    }
-
-    // APKCombo's download page lists every variant (APK/XAPK, per architecture). Each entry is either a signed
-    // storage link wrapped in /r2?u=… or a site link that needs the visitor's check-in token appended.
-    async function probeApkCombo(ctx) {
-        const url = `https://apkcombo.com/genericApp/${ctx.encodedPackageId}/download/apk`;
-        const page = await fetchText(url, ctx);
-        const pageUrl = page.finalUrl || url;
-        const files = listApkComboVariants(page.text, pageUrl);
-        if (!files.length) throw new SourceFailure('No files listed');
-        const version = files.map(file => VERSION_RE.exec(file.label)?.[0]).find(Boolean) || null;
-        return { version, pageUrl, data: { files, pageUrl } };
-    }
-
-    function listApkComboVariants(markup, pageUrl) {
-        const variants = new Map();
-        for (const anchor of parseMarkup(markup).querySelectorAll('.file-list a[href]')) {
-            const link = tryParseUrl(anchor.getAttribute('href'), pageUrl);
-            if (!link) continue;
-            const wrapped = link.pathname === '/r2' ? tryParseUrl(link.searchParams.get('u')) : null;
-            const target = wrapped || link;
-            if (target.protocol !== 'https:' || variants.has(target.href)) continue;
-            variants.set(target.href, {
-                url: target.href,
-                label: cleanText(anchor.textContent).slice(0, 80) || `Variant ${variants.size + 1}`,
-                needsToken: !wrapped,
-                // APKCombo itself handed out this storage link.
-                viaSource: Boolean(wrapped) && hostMatches(wrapped.hostname, ['r2.cloudflarestorage.com'])
-            });
-        }
-        return [...variants.values()];
-    }
-
-    async function resolveApkCombo(ctx, data) {
-        const { files, pageUrl } = data || (await probeApkCombo(ctx)).data;
-        if (!files.some(file => file.needsToken)) return { files, kind: 'choice' };
-
-        const token = await fetchText('https://apkcombo.com/checkin', ctx, {
-            method: 'POST',
-            headers: { Referer: pageUrl, Origin: 'https://apkcombo.com' }
-        }).then(result => result.text.trim().replace(/^&+/, ''), () => '');
-        const usable = /^[\w.~%=&-]{1,999}$/.test(token);
-        return {
-            files: files.map(file => (file.needsToken && usable ? { ...file, url: appendQuery(file.url, token) } : file)),
-            kind: 'choice'
-        };
-    }
-
-    async function probeAptoide(ctx) {
-        const result = await fetchJson(`https://web-api.aptoide.com/search?query=${ctx.encodedPackageId}`, ctx);
-        // Aptoide also hosts user-run stores. Its own malware check ranks every file (TRUSTED, WARNING, UNKNOWN…):
-        // prefer a TRUSTED listing, and don't open anything else before the user has seen the rank.
-        const listings = (result.json?.datalist?.list || []).filter(entry => entry?.package === ctx.packageId);
-        const listing = listings.find(entry => entry.file?.malware?.rank === 'TRUSTED') || listings[0];
-        const files = listing ? aptoideParts(listing) : [];
-        if (!files.length) throw new NotListed();
-        const rank = listing.file?.malware?.rank;
-        const warning = rank === 'TRUSTED' ? null : rank ? `Aptoide's malware check says ${String(rank).slice(0, 20)}` : 'Aptoide hasn’t checked this file';
-        return { version: listing.file?.vername || null, data: { files: files.map(file => ({ ...file, warning })) } };
-    }
-
-    // Base APK first, then any split APKs and expansion (OBB) files that must be installed with it.
-    function aptoideParts(listing) {
-        const parts = [];
-        const add = (path, label) => {
-            if (typeof path === 'string' && path) parts.push({ url: path.replace(/^http:\/\//i, 'https://'), label });
-        };
-        add(listing.file?.path, 'Base APK');
-        (listing.aab?.splits || []).forEach((split, position) => add(split?.path, split?.name ? `Split · ${split.name}` : `Split ${position + 1}`));
-        Object.entries(listing.obb || {}).forEach(([kind, entry]) => add(entry?.path, `OBB · ${kind}`));
-        return parts;
-    }
-
-    // Uptodown's search, queried with a package id, returns exactly that app, or an "empty-search" list
-    // followed by unrelated suggestions, so the empty marker must be checked first. A page with neither is not a
-    // search result we recognise (maintenance, a changed layout), so it's "couldn't check", not "not found".
-    async function probeUptodown(ctx) {
-        const page = await fetchText(`https://en.uptodown.com/android/search?query=${ctx.encodedPackageId}`, ctx);
-        if (page.text.includes('data-list-name="empty-search"')) throw new NotListed();
-        const appPage = /https:\/\/[a-z0-9-]+\.en\.uptodown\.com\/android/.exec(page.text)?.[0];
-        if (!appPage) throw new SourceFailure('Unexpected answer from the site');
-        return { version: null, pageUrl: `${appPage}/download` };
     }
 
     // Other F-Droid-format repos, read through IzzyOnDroid's multi-repo browser. The page lists direct APK
@@ -1649,7 +1596,7 @@
             return { version, data: { files: [{ url: apk.href, label: `APK${version ? ` \u00b7 ${displayVersion(version)}` : ''}` }] } };
         };
         return {
-            id, group: 'direct', label, color, hint, hosts, page, probe, defaultOn,
+            id, group: 'direct', label, color, hint, hosts, page, probe, defaultOn, check: 'auto', checkHost: 'apt.izzysoft.de',
             resolve: async (ctx, data) => ({ files: (data || (await probe(ctx)).data).files })
         };
     }
@@ -1689,7 +1636,7 @@
     function fdroidRepoSource({ id, label, color, apiBase, repoBase, page, hosts }) {
         const probe = ctx => probeFdroidRepo(ctx, apiBase, repoBase);
         return {
-            id, group: 'direct', label, color, hint: 'Open-source build', hosts, page, probe,
+            id, group: 'direct', label, color, hint: 'Open-source build', hosts, page, probe, check: 'auto', checkHost: new URL(apiBase).hostname,
             resolve: async (ctx, data) => ({ files: (data || (await probe(ctx)).data).files })
         };
     }
@@ -1796,6 +1743,10 @@
         if (status) status.textContent = patchStatusText();
     }
 
+    function minutesUntil(timestamp) {
+        return Math.max(1, Math.ceil((timestamp - Date.now()) / 60000));
+    }
+
     function relativeTime(timestamp) {
         const minutes = Math.round((Date.now() - timestamp) / 60000);
         if (minutes < 1) return 'just now';
@@ -1821,11 +1772,35 @@
         try {
             const [meta, data] = await Promise.all([readPatchMeta(), GM.getValue(PATCH_DATA_KEY, null)]);
             clearLegacyPatchKeys();
-            if (!meta || !isIndexPart(data?.community) || !isIndexPart(data?.official)) return null;
+            if (!meta) return null;
+            if (!isValidIndexPart(data?.community, 'community') || !isValidIndexPart(data?.official, 'official')) {
+                // Damaged, or written in a shape this version doesn't know. Its ETags go too, so the next check
+                // downloads the list in full instead of getting "304 Not Modified" for data it can't use.
+                console.warn(`${LOG_PREFIX} Ignoring a damaged stored patch list`);
+                await Promise.all([GM.setValue(PATCH_META_KEY, null), GM.setValue(PATCH_DATA_KEY, null)]);
+                return null;
+            }
             return { fetchedAt: meta.fetchedAt, community: data.community, official: data.official };
         } catch {
             return null;
         }
+    }
+
+    // Checks every app entry, not just the outer shape: the menu reads `bundles`, `versions` and `patches` of
+    // whatever app is open, so one bad entry would otherwise break it for that app.
+    function isValidIndexPart(part, kind) {
+        if (!isIndexPart(part) || Array.isArray(part.apps)) return false;
+        const entries = Object.values(part.apps);
+        if (entries.length > MAX_PATCH_APPS) return false;
+        return entries.every(app => app && typeof app === 'object' && (kind === 'community'
+            ? Array.isArray(app.bundles) && app.bundles.length <= MAX_BUNDLES_PER_APP && app.bundles.every(isValidPatchEntry)
+            : isValidPatchEntry(app)));
+    }
+
+    function isValidPatchEntry(entry) {
+        const strings = value => Array.isArray(value) && value.every(item => typeof item === 'string');
+        return Boolean(entry) && typeof entry === 'object' && Number.isFinite(entry.patches)
+            && strings(entry.versions) && (entry.experimental === undefined || strings(entry.experimental));
     }
 
     // An older version's summary (about 500 KB) would otherwise stay in storage for good. Runs on every load, not
@@ -1907,6 +1882,7 @@
     // so one malformed bundle is skipped instead of failing the whole index.
     function buildCommunityIndex(data) {
         const apps = {};
+        let appCount = 0;
         const store = data?.store && typeof data.store === 'object' ? data.store : {};
         const compatibilities = Array.isArray(data?.compatibilities) ? data.compatibilities : [];
         for (const bundle of Array.isArray(data?.bundles) ? data.bundles : []) {
@@ -1916,7 +1892,12 @@
                     return Array.isArray(patch.compatiblePackages) ? patch.compatiblePackages : compatibilities[key];
                 });
                 for (const [packageName, info] of perApp) {
-                    apps[packageName] ||= { name: String(store[packageName]?.name || info.name || ''), inStore: Boolean(store[packageName]), bundles: [] };
+                    if (!apps[packageName]) {
+                        if (appCount >= MAX_PATCH_APPS) continue;
+                        appCount += 1;
+                        apps[packageName] = { name: String(store[packageName]?.name || info.name || ''), inStore: Boolean(store[packageName]), bundles: [] };
+                    }
+                    if (apps[packageName].bundles.length >= MAX_BUNDLES_PER_APP) continue;
                     apps[packageName].bundles.push({
                         bundle: String(bundle.name || bundle.repo || 'Patch bundle').slice(0, 60),
                         author: String(bundle.author || '').slice(0, 40),
@@ -1937,7 +1918,9 @@
 
     function buildOfficialIndex(data) {
         const apps = {};
+        let appCount = 0;
         for (const [packageName, info] of countPatchesByPackage(data?.patches, patch => patch.compatiblePackages)) {
+            if (++appCount > MAX_PATCH_APPS) break;
             apps[packageName] = {
                 name: String(info.name || ''), patches: info.count, ...versionSummary(info),
                 // Morphe marks apps whose patches only work on a full APK (not a split bundle such as XAPK).
@@ -2017,17 +2000,24 @@
     }
 
     // Merged view of both index parts for one app, or null when Morphe has nothing for it.
+    // Never throws: a bad entry means "no patches", not a menu that won't open.
     function patchInfo(packageId) {
         if (!patchIndex) return null;
-        const community = patchIndex.community.apps[packageId];
-        const official = patchIndex.official.apps[packageId];
-        if (!community?.bundles.length && !official) return null;
-        return {
-            name: community?.name || official?.name || '',
-            inStore: Boolean(community?.inStore),
-            community: community?.bundles || [],
-            official: official || null
-        };
+        try {
+            const own = apps => (Object.hasOwn(apps, packageId) ? apps[packageId] : undefined);
+            const community = own(patchIndex.community.apps);
+            const official = own(patchIndex.official.apps);
+            if (!community?.bundles?.length && !official) return null;
+            return {
+                name: community?.name || official?.name || '',
+                inStore: Boolean(community?.inStore),
+                community: community?.bundles || [],
+                official: official || null
+            };
+        } catch (error) {
+            console.warn(`${LOG_PREFIX} Skipped a damaged patch entry`, error);
+            return null;
+        }
     }
 
     function pluralPatches(count) {
@@ -2072,7 +2062,7 @@
         bundles.sort((a, b) => b.recommended - a.recommended);
         bundles.forEach((bundle, index) => rows.push({
             id: `morphe-${index}`, label: bundle.bundle, color: MORPHE_TEAL,
-            badge: bundle.recommended ? 'Recommended' : 'Patch', badgeClass: 'pas-badge-morphe',
+            badge: bundle.recommended ? 'Recommended' : 'Patch', badgeClass: bundle.recommended ? 'pas-badge-morphe pas-badge-rec' : 'pas-badge-morphe',
             url: bundle.recommended ? `https://github.com/${bundle.repo}` : appUrl,
             // A bundle's name and author are whatever its publisher wrote; for a recommended one the row shows the
             // GitHub repo it was matched on, so a look-alike name can't borrow the badge unnoticed.
@@ -2093,8 +2083,12 @@
 
     async function attachPatchChip(root, anchor, ctx) {
         if (!settings.showPatches) return;
-        await getPatchIndex(ctx.packageId);
-        renderPatchChip(root, anchor, ctx);
+        try {
+            await getPatchIndex(ctx.packageId);
+            renderPatchChip(root, anchor, ctx);
+        } catch (error) {
+            console.warn(`${LOG_PREFIX} Could not show the Morphe badge`, error);
+        }
     }
 
     // Adds, replaces or removes the chip to match the current index.
@@ -2158,14 +2152,18 @@
     // Uses the callback form of GM.xmlHttpRequest: Greasemonkey 4 returns undefined instead of a promise, while
     // Tampermonkey and Violentmonkey support callbacks too. Page-bound requests are registered so teardown()
     // can cancel them when the user navigates away.
-    function gmFetch(url, ctx, { method = 'GET', headers, body, timeout = REQUEST_TIMEOUT_MS, maxLength = MAX_RESPONSE_CHARS } = {}) {
+    // Requests go without cookies (`anonymous`) unless the caller says otherwise: only the on-click APKPure check
+    // needs them. Tampermonkey and Violentmonkey document `anonymous`; Greasemonkey 4 doesn't.
+    function gmFetch(url, ctx, { method = 'GET', headers, body, timeout = REQUEST_TIMEOUT_MS, maxLength = MAX_RESPONSE_CHARS, anonymous = true } = {}) {
         if (ctx !== null) assertCurrent(ctx);
         return new Promise((resolve, reject) => {
             let settled = false;
             let ticket = null;
+            let watchdog = 0;
             const finish = (outcome, value) => {
                 if (settled) return;
                 settled = true;
+                window.clearTimeout(watchdog);
                 if (ticket) inflightRequests.delete(ticket);
                 if (ctx !== null && ctx.sessionId !== state.sessionId) reject(new PageChanged());
                 else if (outcome === 'ok') resolve(value);
@@ -2174,23 +2172,33 @@
             let control;
             try {
                 control = GM.xmlHttpRequest({
-                    url, method, headers, data: body, timeout,
+                    url, method, headers, data: body, timeout, anonymous,
                     onload: reply => {
-                        if (!reply?.status) return finish('fail', new SourceFailure('Network error'));
+                        if (!reply?.status) return finish('fail', new SourceFailure('Network error', { kind: 'network' }));
                         // A source's answer is parsed on the page's thread; refuse one far bigger than any real one.
                         if ((reply.responseText || '').length > maxLength) return finish('fail', new SourceFailure('Response too large'));
                         return finish('ok', { status: reply.status, finalUrl: reply.finalUrl || url, headers: reply.responseHeaders || '', text: reply.responseText || '' });
                     },
-                    onerror: failure => finish('fail', new SourceFailure(networkFailureReason(failure))),
-                    ontimeout: () => finish('fail', new SourceFailure('Timed out')),
+                    onerror: failure => finish('fail', networkFailure(failure)),
+                    ontimeout: () => finish('fail', new SourceFailure('Timed out', { kind: 'timeout' })),
                     onabort: () => finish('fail', new SourceFailure('Cancelled'))
                 });
             } catch (failure) {
-                finish('fail', new SourceFailure(networkFailureReason(failure)));
+                finish('fail', networkFailure(failure));
                 return;
             }
             // Tampermonkey also returns a promise that rejects on errors the callbacks already handle.
             if (typeof control?.then === 'function') control.then(null, () => {});
+            if (!settled) {
+                watchdog = window.setTimeout(() => {
+                    finish('fail', new SourceFailure('Timed out', { kind: 'timeout' })); // first, so onabort can't win
+                    try {
+                        control?.abort?.();
+                    } catch {
+                        // Already finished.
+                    }
+                }, timeout + WATCHDOG_MARGIN_MS);
+            }
             if (ctx !== null && !settled) {
                 ticket = {
                     sessionId: ctx.sessionId,
@@ -2224,9 +2232,22 @@
     function expectSuccess(result) {
         const { status } = result;
         if (status === 404 || status === 410) throw new NotListed();
-        if (isBotCheck(result)) throw new SourceFailure('Cloudflare check — open the site');
+        if (isBotCheck(result)) throw new SourceFailure('Cloudflare check — open the site', { kind: 'challenge' });
         if (status >= 200 && status < 300) return result;
-        throw new SourceFailure(`HTTP ${status}`);
+        if (status === 401 || status === 403) throw new SourceFailure(`HTTP ${status}`, { kind: 'denied' });
+        if (status === 429 || status === 503) {
+            throw new SourceFailure(`HTTP ${status}`, { kind: 'rate', retryAfterMs: retryAfterMs(result.headers) });
+        }
+        throw new SourceFailure(`HTTP ${status}`, { kind: status >= 500 ? 'server' : 'other' });
+    }
+
+    // Retry-After is either seconds or an HTTP date. Null when missing or unreadable.
+    function retryAfterMs(headers) {
+        const value = headerValue(headers, 'retry-after');
+        if (!value) return null;
+        if (/^\d{1,9}$/.test(value)) return Number(value) * 1000;
+        const date = Date.parse(value);
+        return Number.isFinite(date) ? Math.max(0, date - Date.now()) : null;
     }
 
     // Cloudflare answers automated requests with a 403/503 interstitial instead of the page.
@@ -2235,11 +2256,11 @@
             && /cf-mitigated|challenge-platform|just a moment/i.test(`${headers}\n${text.slice(0, 4000)}`);
     }
 
-    function networkFailureReason(failure) {
+    function networkFailure(failure) {
         const detail = [failure, failure?.error, failure?.message, failure?.type].filter(part => typeof part === 'string').join(' ');
-        if (/timeout/i.test(detail)) return 'Timed out';
-        if (/not (?:permitted|allowed)|@connect|blacklist|denied/i.test(detail)) return 'Blocked by script manager';
-        return 'Network error';
+        if (/timeout/i.test(detail)) return new SourceFailure('Timed out', { kind: 'timeout' });
+        if (/not (?:permitted|allowed)|@connect|blacklist|denied/i.test(detail)) return new SourceFailure('Blocked by script manager', { kind: 'manager' });
+        return new SourceFailure('Network error', { kind: 'network' });
     }
 
     function failureText(error) {
@@ -2467,12 +2488,6 @@
         return `v${String(version).replace(/^v(?=\d)/i, '')}`;
     }
 
-    function appendQuery(url, query) {
-        const parsed = new URL(url);
-        parsed.search = parsed.search ? `${parsed.search}&${query}` : `?${query}`;
-        return parsed.href;
-    }
-
     function fileNameFromHeaders(headers) {
         const match = (headerValue(headers, 'content-disposition') || '').slice(0, 1024).match(/filename\*?=(?:UTF-8'')?"?([^";\r\n]+)/i);
         return match ? safeDecode(match[1]) : null;
@@ -2609,11 +2624,6 @@
             .pas-section + .pas-section { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--pas-divider); }
             .pas-section-title { margin: 0; padding: 12px 12px 4px; color: var(--pas-muted); font: 500 12px/16px "Google Sans", Roboto, Arial, sans-serif; letter-spacing: .06em; text-transform: uppercase; }
             .pas-note { margin: 0 12px 8px; color: var(--pas-muted); font-size: 13px; }
-            .pas-warning {
-                display: flex; align-items: flex-start; gap: 8px; margin: 4px 4px 8px; padding: 8px 12px; border-radius: 12px;
-                background: color-mix(in srgb, var(--pas-error) 12%, transparent); color: var(--pas-error); font-size: 12px; line-height: 16px;
-            }
-            .pas-warning .pas-icon { width: 16px; height: 16px; }
             .pas-list { list-style: none; margin: 0; padding: 0; }
             .pas-row-wrap { display: flex; align-items: center; gap: 2px; }
             .pas-row {
@@ -2652,6 +2662,7 @@
             .pas-text-btn {
                 display: inline-flex; align-items: center; gap: 6px; height: 36px; min-height: 0; padding: 0 12px; border: 0; border-radius: 18px;
                 background: transparent; color: var(--pas-primary); font: 500 14px "Google Sans", Roboto, Arial, sans-serif; cursor: pointer;
+                white-space: nowrap;
             }
             .pas-text-btn:hover { background: color-mix(in srgb, var(--pas-primary) 10%, transparent); }
             .pas-footer-group { display: flex; gap: 4px; min-width: 0; }
@@ -2685,6 +2696,17 @@
             .pas-switch input:checked { background: var(--pas-primary); border-color: var(--pas-primary); }
             .pas-switch input:checked::before { transform: translateX(16px); background: var(--pas-surface); }
             .pas-root:dir(rtl) .pas-switch input:checked::before { transform: translateX(-16px); }
+            /* The menu is in English on right-to-left pages too: the layout mirrors, but each line of text runs left to right
+               so its punctuation stays at the end ("themselves.", "Filter sources…"). */
+            .pas-root:dir(rtl) :is(.pas-title, .pas-pkg, .pas-row-label, .pas-row-sub, .pas-note, .pas-section-title, .pas-files-intro,
+                .pas-file-label, .pas-filter, .pas-banner-text) { direction: ltr; text-align: right; }
+            .pas-root:dir(rtl) .pas-empty { direction: ltr; }
+            /* Phones: room for the text. The plain badges repeat what the row's icon shows; "Recommended" stays. */
+            @media (max-width: 420px) {
+                .pas-row .pas-badge:not(.pas-badge-rec) { display: none; }
+                .pas-footer .pas-text-btn { gap: 4px; padding: 0 8px; }
+                .pas-footer .pas-text-btn:not(.pas-support) .pas-icon { display: none; }
+            }
 
             .pas-banner {
                 position: fixed; inset-inline-end: 24px; bottom: 24px; z-index: 2147482000; display: flex; align-items: center; gap: 12px;

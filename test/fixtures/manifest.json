@@ -1,0 +1,15 @@
+{
+  "about": "Recorded responses used by the tests. Captured 2026-10-11 (per the test files that use them) and trimmed to the parts Sideport reads; *.gz files are gzip-compressed. 'request' is the URL Sideport asks for that answer. Re-record with the same request when a source changes, and update 'captured'.",
+  "fixtures": [
+    { "file": "bundles.json.gz", "request": "https://morphe-patches.software/data/bundles.json", "captured": "2026-10-11", "note": "representative subset of the community index" },
+    { "file": "patches-list.json.gz", "request": "https://raw.githubusercontent.com/MorpheApp/morphe-patches/main/patches-list.json", "captured": "2026-10-11" },
+    { "file": "fd_org.fdroid.fdroid.json", "request": "https://f-droid.org/api/v1/packages/org.fdroid.fdroid", "captured": "2026-10-11" },
+    { "file": "fd_com.nonexistent.sideportaudit.json", "request": "https://f-droid.org/api/v1/packages/com.nonexistent.sideportaudit", "captured": "2026-10-11", "note": "404 body" },
+    { "file": "iz_in.sunilpaulmathew.izzyondroid.json", "request": "https://apt.izzysoft.de/fdroid/api/v1/packages/in.sunilpaulmathew.izzyondroid", "captured": "2026-10-11" },
+    { "file": "izr_archive_org.fdroid.fdroid.html", "request": "https://apt.izzysoft.de/fdroid/index/apk/org.fdroid.fdroid?repo=archive", "captured": "2026-10-11" },
+    { "file": "izr_guardian_com.nonexistent.sideportaudit.html", "request": "https://apt.izzysoft.de/fdroid/index/apk/com.nonexistent.sideportaudit?repo=guardian", "captured": "2026-10-11", "note": "404 body" },
+    { "file": "izr_guardian_info.guardianproject.ripple.html", "request": "https://apt.izzysoft.de/fdroid/index/apk/info.guardianproject.ripple?repo=guardian", "captured": "2026-10-11" },
+    { "file": "izr_guardian_org.thoughtcrime.securesms.html", "request": "https://apt.izzysoft.de/fdroid/index/apk/org.thoughtcrime.securesms?repo=guardian", "captured": "2026-10-11" },
+    { "file": "izr_guardian_org.torproject.android.html", "request": "https://apt.izzysoft.de/fdroid/index/apk/org.torproject.android?repo=guardian", "captured": "2026-10-11" }
+  ]
+}

@@ -27,7 +27,9 @@ const SCENARIOS = {
     'redirect loop (3xx surfaced)': () => ({ status: 310 }),
     'status 0': () => ({ status: 0 })
 };
-const PROBES = ['apkpure', 'apkcombo', 'aptoide', 'fdroid', 'guardian', 'uptodown'];
+const PROBES = ['apkpure-xapk', 'fdroid', 'izzy', 'guardian'];
+// Each scenario starts clean: no cached answers and no paused sites (the pause is tested in backoff.test.mjs).
+const reset = () => { sp.probeCache.clear(); sp.hostBackoff.clear(); };
 const table = [];
 
 for (const [name, reply] of Object.entries(SCENARIOS)) {
@@ -35,7 +37,7 @@ for (const [name, reply] of Object.entries(SCENARIOS)) {
         scenario = reply;
         const row = { scenario: name };
         for (const id of PROBES) {
-            sp.probeCache.clear();
+            reset();
             const ctx = sp.state.mount.ctx;
             const result = await sp.getProbe(ctx, sp.SOURCE_BY_ID.get(id)).catch(e => ({ state: `threw ${e.name}` }));
             row[id] = result.state === 'unknown' ? `unknown: ${result.message}` : result.state;
@@ -49,30 +51,31 @@ test('FIXED N11: an unrecognised 200 page is unknown (couldn-t check) for every 
     for (const [name, reply] of [['200 unexpected HTML', SCENARIOS['200 unexpected HTML']], ['invalid JSON', SCENARIOS['invalid JSON']]]) {
         scenario = reply;
         for (const id of PROBES) {
-            sp.probeCache.clear();
+            reset();
             const result = await sp.getProbe(sp.state.mount.ctx, sp.SOURCE_BY_ID.get(id));
             assert.equal(result.state, 'unknown', `${name} / ${id}`);
         }
     }
 });
 
-test('PF-01: slow responses: all 8 checks run at once (8 slots, one per site)', async () => {
+test('PF-01: slow responses: checks to different sites run at once; one site gets one at a time', async () => {
     scenario = () => ({ status: 404, delay: 200 });
-    sp.probeCache.clear();
+    reset();
     const start = Date.now();
     sp.runProbes(sp.state.mount.ctx);
     await wait(10);
     const active = sp.activeProbes(); const queued = sp.probeQueue.length;
     await wait(600);
     console.log(`# active=${active} queued=${queued} remaining=${sp.probeQueue.length} elapsed≈${Date.now() - start}ms`);
-    assert.equal(active, 8);
+    // F-Droid and IzzyOnDroid at once; Guardian (also on IzzyOnDroid's host) waits for IzzyOnDroid.
+    assert.equal(active, 2);
     assert.equal(queued, 0);
     assert.equal(sp.probeQueue.length, 0);
 });
 
 test('never-responding request + navigation: teardown cancels, slots are released', async () => {
     scenario = () => 'hang';
-    sp.probeCache.clear();
+    reset();
     sp.runProbes(sp.state.mount.ctx);
     await wait(10);
     sp.teardown();

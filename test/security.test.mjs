@@ -57,21 +57,15 @@ test('SEC-04: the version row is still found when it comes after other "Version"
 
 test('SEC-05: an oversized source answer is refused before parsing', async () => {
     const big = await boot({ route: d => (/morphe|patches-list/.test(d.url) ? { status: 200, text: '{}' } : { status: 200, text: 'x'.repeat(6 * 1024 * 1024) }) });
-    const result = await big.sp.getProbe(big.sp.state.mount.ctx, big.sp.SOURCE_BY_ID.get('uptodown'));
+    const result = await big.sp.getProbe(big.sp.state.mount.ctx, big.sp.SOURCE_BY_ID.get('fdroid'));
     assert.deepEqual([result.state, result.message], ['unknown', 'Response too large']);
     big.window.close();
 });
 
-test('SEC-06: R2 storage is trusted only through APKCombo\'s own /r2 link; the Oracle host is gone', () => {
-    const page = `<ul class="file-list">
-        <li><a href="/r2?u=https%3A%2F%2Fbucket.r2.cloudflarestorage.com%2Fa.apk">APK 1.0</a></li>
-        <li><a href="https://other.r2.cloudflarestorage.com/b.apk">APK 1.0 direct</a></li></ul>`;
-    const files = sp.listApkComboVariants(page, 'https://apkcombo.com/app/download/apk');
-    const [wrapped, direct] = files;
-    assert.equal(wrapped.viaSource, true);
-    assert.equal(direct.viaSource, false);
-    const hosts = sp.SOURCE_BY_ID.get('apkcombo').hosts;
-    assert.equal(sp.isAllowedHost(direct.url, hosts), false, 'a bare R2 URL is not trusted');
+test('SEC-06: shared cloud storage is not trusted for any source; the Oracle host is gone', () => {
+    for (const source of sp.SOURCES.filter(s => s.hosts)) {
+        assert.equal(sp.isAllowedHost('https://other.r2.cloudflarestorage.com/b.apk', source.hosts), false, source.id);
+    }
     assert.equal(sp.isAllowedHost('https://x.objectstorage.eu-amsterdam-1.oraclecloud.com/a.apk', sp.SOURCE_BY_ID.get('guardian').hosts), false);
 });
 
