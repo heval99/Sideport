@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Sideport
 // @namespace    https://github.com/heval99/sideport
-// @version      1.2.0
+// @version      1.2.1
 // @description  Get any Google Play app as an APK: direct downloads from 6 sources, APK stores, Morphe patches, open-source alternatives and opt-in mod sites — one button on every app page.
 // @author       heval99
 // @license      PolyForm-Noncommercial-1.0.0
@@ -60,15 +60,18 @@
     const OK_RESULT_TTL_MS = 30 * 60 * 1000;        // "available" answers (and their versions) are re-checked after this
     const DOWNLOAD_FRESH_MS = 10 * 60 * 1000;       // older file links are fetched again before a download uses them
     const SETTINGS_KEY = 'sideport-settings-v1';
-    const PATCH_META_KEY = 'sideport-patch-meta-v3';   // { fetchedAt, communityEtag, officialEtag }: rewritten on every check
-    const PATCH_DATA_KEY = 'sideport-patch-data-v3';   // { community, official }: rewritten only when Morphe changed
+    // The version suffix changes whenever the stored summary's shape changes. A 304 from Morphe keeps the stored
+    // summary, so without a new key an update to how it is built would never reach existing installs.
+    const PATCH_META_KEY = 'sideport-patch-meta-v4';   // { fetchedAt, communityEtag, officialEtag }: rewritten on every check
+    const PATCH_DATA_KEY = 'sideport-patch-data-v4';   // { community, official }: rewritten only when Morphe changed
+    const LEGACY_PATCH_KEYS = ['sideport-patch-meta-v3', 'sideport-patch-data-v3'];   // emptied once (no deleteValue grant)
     // Checking is cheap: Morphe answers "304 Not Modified" (no body) when its list hasn't changed since our ETag.
     const PATCH_INDEX_TTL_MS = 30 * 60 * 1000;
     const PATCH_INDEX_MISSING_RECHECK_MS = 5 * 60 * 1000;   // apps not in the list yet are re-checked sooner
     const PATCH_INDEX_RETRY_MS = 5 * 60 * 1000;             // back-off after a failed download
     const PATCH_INDEX_TIMEOUT_MS = 45000;
     const MAX_RESPONSE_CHARS = 5 * 1024 * 1024;        // largest source answer accepted (the biggest real one is ~1 MB)
-    const MAX_PATCH_INDEX_CHARS = 25 * 1024 * 1024;    // Morphe's community index is ~2 MB today
+    const MAX_PATCH_INDEX_CHARS = 25 * 1024 * 1024;    // Morphe's community index is ~6.6 MB today (Dec 2026)
     const MORPHE_BUNDLES_URL = 'https://morphe-patches.software/data/bundles.json';
     const MORPHE_OFFICIAL_URL = 'https://raw.githubusercontent.com/MorpheApp/morphe-patches/main/patches-list.json';
     const MORPHE_OFFICIAL_PAGE = 'https://morphe.software/';
@@ -145,8 +148,10 @@
         izzyRepoSource({
             id: 'guardian', label: 'Guardian Project', color: '#6a3d9a', repo: 'guardian',
             hint: 'Official builds of privacy apps (Signal, Orbot\u2026)',
-            // The repo serves files from GitLab Pages and from its own GitHub repo (not all of raw.githubusercontent.com).
-            hosts: ['guardianproject.info', 'guardianproject.gitlab.io', 'raw.githubusercontent.com/guardianproject/']
+            // The repo serves files from GitLab Pages, its own GitHub repo and its own S3 bucket (Signal) — path
+            // prefixes, not all of raw.githubusercontent.com or S3. Path-prefix entries match the host exactly.
+            hosts: ['guardianproject.info', 'guardianproject.gitlab.io', 'raw.githubusercontent.com/guardianproject/',
+                's3.amazonaws.com/guardianproject/', 's3.dualstack.us-east-1.amazonaws.com/guardianproject/']
         }),
         izzyRepoSource({
             id: 'fdroid-archive', label: 'F-Droid archive', color: '#5c6bc0', repo: 'archive',
@@ -423,7 +428,7 @@
             return;
         }
         const anchor = createMainButton();
-        const root = el('div', { className: `pas-root pas-mount ${strategy === 'row' ? 'pas-after-row' : 'pas-inline'}` }, anchor);
+        const root = el('div', { className: `pas-root pas-mount ${strategy === 'row' ? 'pas-after-row' : 'pas-inline'}`, lang: 'en' }, anchor);
         target.after(root);
         setMount(root, anchor, ctx, widget);
         // If Play rendered this widget inside a hidden container, our button is invisible too: move on to the
@@ -441,7 +446,7 @@
 
     function mountAfterHeading(heading, ctx) {
         const anchor = createMainButton();
-        const root = el('div', { className: 'pas-root pas-mount pas-after-heading' }, anchor);
+        const root = el('div', { className: 'pas-root pas-mount pas-after-heading', lang: 'en' }, anchor);
         heading.insertAdjacentElement('afterend', root);
         setMount(root, anchor, ctx, null);
     }
@@ -465,7 +470,7 @@
                 state.mount = null;
             }
         }, icon('close'));
-        const root = el('div', { className: 'pas-root pas-mount pas-banner', role: 'region', 'aria-label': 'APK sources' },
+        const root = el('div', { className: 'pas-root pas-mount pas-banner', role: 'region', 'aria-label': 'APK sources', lang: 'en' },
             el('p', { className: 'pas-banner-text', text: message || bannerMessage() }),
             anchor,
             dismiss);
@@ -739,7 +744,7 @@
         const body = el('div', { className: 'pas-body' });
         const footer = el('div', { className: 'pas-footer' });
         const live = el('div', { className: 'pas-sr-only', role: 'status', 'aria-live': 'polite' });
-        const root = el('div', { className: 'pas-root pas-menu', role: 'dialog', 'aria-label': 'APK sources', tabindex: '-1', hidden: true },
+        const root = el('div', { className: 'pas-root pas-menu', role: 'dialog', 'aria-label': 'APK sources', tabindex: '-1', hidden: true, lang: 'en' },
             el('div', { className: 'pas-header' },
                 el('div', { className: 'pas-heading' },
                     title,
@@ -952,7 +957,7 @@
         let sub = hint || safeHost(url);
         let tone = '';
         if (probe?.state === 'ok') {
-            sub = probe.version ? `Available \u00b7 v${probe.version}` : 'Available \u00b7 opens the app page';
+            sub = probe.version ? `Available \u00b7 ${displayVersion(probe.version)}` : 'Available \u00b7 opens the app page';
             tone = 'ok';
         } else if (probe?.state === 'missing') {
             sub = 'Not found on this source';
@@ -988,7 +993,7 @@
         let sub = source.hint;
         let tone = '';
         if (probe?.state === 'ok') {
-            sub = probe.version ? `Available · v${probe.version}` : 'Available';
+            sub = probe.version ? `Available · ${displayVersion(probe.version)}` : 'Available';
             tone = 'ok';
         } else if (probe?.state === 'missing') {
             sub = 'Not found on this source';
@@ -1173,9 +1178,10 @@
                 window.clearTimeout(armed);
                 settings = defaultSettings();
                 saveSettings();
-                syncPatchChip();
                 renderSettingsView(true);
-                showToast('Settings reset to defaults');
+                showToast('Settings reset to defaults · reloading the patch list');
+                // The chip reappears once the list has been downloaded again (syncPatchChip starts that download).
+                resetPatchIndex().then(syncPatchChip);
             }
         }, 'Reset');
         return button;
@@ -1238,7 +1244,16 @@
 
         if (event.key === 'Escape') {
             event.preventDefault();
-            if (menu.view === 'settings') backToSources(); else closeMenu(true);
+            if (menu.view === 'settings') {
+                backToSources();
+            } else if (menu.filter.value) {
+                // First Escape clears a typed filter (and keeps the menu open); the next one closes the menu.
+                menu.filter.value = '';
+                applyFilter();
+                menu.filter.focus();
+            } else {
+                closeMenu(true);
+            }
             return;
         }
         if (event.key === 'Tab') {
@@ -1353,7 +1368,7 @@
                 setAction(source.id, { text: 'Popup blocked — use the link below', tone: 'warn', files });
                 return;
             }
-            const version = probe?.version ? ` · v${probe.version}` : '';
+            const version = probe?.version ? ` · ${displayVersion(probe.version)}` : '';
             setAction(source.id, files.length > 1
                 ? { text: `Started ${files[0].label} — ${files.length - 1} more below`, tone: 'ok', files, filesIntro: 'All parts are needed to install (use a split-APK installer):' }
                 : { text: `Download started${version}`, tone: 'ok' });
@@ -1631,7 +1646,7 @@
             const found = scanRepoPage(result.text, result.finalUrl) || parseRepoPage(result.text, result.finalUrl);
             if (!found) throw new SourceFailure('Unexpected answer from the site');
             const { apk, version } = found;
-            return { version, data: { files: [{ url: apk.href, label: `APK${version ? ` \u00b7 v${version}` : ''}` }] } };
+            return { version, data: { files: [{ url: apk.href, label: `APK${version ? ` \u00b7 ${displayVersion(version)}` : ''}` }] } };
         };
         return {
             id, group: 'direct', label, color, hint, hosts, page, probe, defaultOn,
@@ -1694,7 +1709,7 @@
         const versionName = build.versionName || String(versionCode);
         return {
             version: versionName,
-            data: { files: [{ url: `${repoBase}/${ctx.encodedPackageId}_${versionCode}.apk`, label: `APK · v${versionName}` }] }
+            data: { files: [{ url: `${repoBase}/${ctx.encodedPackageId}_${versionCode}.apk`, label: `APK · ${displayVersion(versionName)}` }] }
         };
     }
 
@@ -1704,8 +1719,9 @@
     // than PATCH_INDEX_TTL_MS, or sooner when the app being viewed isn't in it yet. Changes reach the open page
     // through onPatchIndexUpdated(). Only the very first load, with nothing cached, waits for the network.
     // The index has two independently revalidated parts, each { etag, apps }:
-    //   community: { pkg: { name, inStore, bundles: [{ bundle, author, patches, versions }] } }  (bundles.json)
-    //   official:  { pkg: { name, patches, versions } }                                          (patches-list.json)
+    //   community: { pkg: { name, inStore, bundles: [{ bundle, author, repo, source, patches, versions, experimental? }] } }  (bundles.json)
+    //   official:  { pkg: { name, patches, versions, experimental?, apkRequired } }                                      (patches-list.json)
+    // `versions` are the newest stable target versions; `experimental` is only present when some are marked so.
     // Storage is split the same way: a small meta record (fetchedAt + ETags) that is rewritten on every check,
     // and the data record, which is only rewritten when Morphe actually changed something.
     async function getPatchIndex(packageId) {
@@ -1804,11 +1820,37 @@
     async function readCachedPatchIndex() {
         try {
             const [meta, data] = await Promise.all([readPatchMeta(), GM.getValue(PATCH_DATA_KEY, null)]);
+            clearLegacyPatchKeys();
             if (!meta || !isIndexPart(data?.community) || !isIndexPart(data?.official)) return null;
             return { fetchedAt: meta.fetchedAt, community: data.community, official: data.official };
         } catch {
             return null;
         }
+    }
+
+    // An older version's summary (about 500 KB) would otherwise stay in storage for good. Runs on every load, not
+    // just the first: a Play tab still running the old version rewrites the old keys until it's reloaded. Only the
+    // small meta record is read to find out; the keys are overwritten with null because the script can't delete values.
+    async function clearLegacyPatchKeys() {
+        try {
+            if ((await GM.getValue(LEGACY_PATCH_KEYS[0], null)) === null) return;
+            await Promise.all(LEGACY_PATCH_KEYS.map(key => GM.setValue(key, null)));
+        } catch (error) {
+            console.warn(`${LOG_PREFIX} Could not clear the old patch list`, error);
+        }
+    }
+
+    // Reset forgets the stored patch list as well, so a damaged copy can't outlive it. The in-memory copy and its
+    // ETags go too: otherwise the next check would get "304 Not Modified" and never rewrite the data record.
+    async function resetPatchIndex() {
+        patchIndex = null;
+        patchIndexFailedAt = 0;
+        try {
+            await Promise.all([GM.setValue(PATCH_META_KEY, null), GM.setValue(PATCH_DATA_KEY, null)]);
+        } catch (error) {
+            console.warn(`${LOG_PREFIX} Could not clear the patch list`, error);
+        }
+        updatePatchStatus();
     }
 
     // The newest index any tab has produced: the in-memory one, or a newer stored one. Only reads the
@@ -1861,7 +1903,7 @@
         return { etag, apps };
     }
 
-    // Reduces the ~2 MB community catalog to the per-app summary the UI needs. Bundles are third-party data,
+    // Reduces the ~6.6 MB community catalog to the per-app summary the UI needs. Bundles are third-party data,
     // so one malformed bundle is skipped instead of failing the whole index.
     function buildCommunityIndex(data) {
         const apps = {};
@@ -1879,8 +1921,10 @@
                         bundle: String(bundle.name || bundle.repo || 'Patch bundle').slice(0, 60),
                         author: String(bundle.author || '').slice(0, 40),
                         repo: /^[\w.-]+\/[\w.-]+$/.test(bundle.repo || '') ? bundle.repo : null,
+                        // Which site hosts the repo (github, codeberg, gitlab): "owner/name" alone doesn't say.
+                        source: /^[a-z]{1,20}$/i.test(bundle.source || '') ? bundle.source.toLowerCase() : null,
                         patches: info.count,
-                        versions: latestVersions(info.versions)
+                        ...versionSummary(info)
                     });
                 }
             } catch (error) {
@@ -1895,7 +1939,7 @@
         const apps = {};
         for (const [packageName, info] of countPatchesByPackage(data?.patches, patch => patch.compatiblePackages)) {
             apps[packageName] = {
-                name: String(info.name || ''), patches: info.count, versions: latestVersions(info.versions),
+                name: String(info.name || ''), patches: info.count, ...versionSummary(info),
                 // Morphe marks apps whose patches only work on a full APK (not a split bundle such as XAPK).
                 apkRequired: info.fileTypes.has('APK_REQUIRED')
             };
@@ -1910,30 +1954,48 @@
         for (const patch of list(patches)) {
             if (!patch || typeof patch !== 'object') continue;
             const compatible = getCompatible(patch);
+            // Each version is { version, experimental }. Only targets can be marked experimental; plain version
+            // lists (the older shape) carry no such flag.
+            const plain = versions => list(versions).map(version => ({ version, experimental: false }));
             const targets = Array.isArray(compatible)
                 ? compatible.map(item => ({
                     packageName: item?.packageName,
                     name: item?.name,
                     fileType: item?.apkFileType,
-                    versions: list(item?.targets).map(target => target?.version).concat(list(item?.versions))
+                    versions: list(item?.targets)
+                        .map(target => ({ version: target?.version, experimental: target?.isExperimental === true }))
+                        .concat(plain(item?.versions))
                 }))
                 : compatible && typeof compatible === 'object'
-                    ? Object.entries(compatible).map(([packageName, versions]) => ({ packageName, versions: list(versions) }))
+                    ? Object.entries(compatible).map(([packageName, versions]) => ({ packageName, versions: plain(versions) }))
                     : [];
             // Bundles can list a patch more than once for an app (the same package twice, or per-version copies under the
             // same name), so each app counts distinct patch names. Unnamed patches count once each.
             const name = typeof patch.name === 'string' && patch.name.trim() ? patch.name.trim().toLowerCase() : Symbol('unnamed');
             for (const target of targets) {
                 if (!toPackageId(target.packageName)) continue;
-                const info = perApp.get(target.packageName) || { count: 0, names: new Set(), name: target.name, versions: new Set(), fileTypes: new Set() };
+                const info = perApp.get(target.packageName)
+                    || { count: 0, names: new Set(), name: target.name, versions: new Set(), experimental: new Set(), fileTypes: new Set() };
                 if (!info.names.has(name)) info.count += 1;
                 info.names.add(name);
-                target.versions.forEach(version => version && info.versions.add(String(version)));
+                target.versions.forEach(({ version, experimental }) => {
+                    if (version) (experimental ? info.experimental : info.versions).add(String(version));
+                });
                 if (typeof target.fileType === 'string') info.fileTypes.add(target.fileType);
                 perApp.set(target.packageName, info);
             }
         }
+        // A version some patch declares as stable is stable, even if another patch marks it experimental.
+        for (const info of perApp.values()) info.versions.forEach(version => info.experimental.delete(version));
         return perApp;
+    }
+
+    // Stable versions (newest first) and, only when there are any, experimental ones. Morphe Manager hides
+    // experimental targets by default, so Sideport leads with the newest stable one too.
+    function versionSummary(info) {
+        const summary = { versions: latestVersions(info.versions) };
+        if (info.experimental.size) summary.experimental = latestVersions(info.experimental);
+        return summary;
     }
 
     // Newest first. Only the leading dotted number counts ("1.2.3-beta4" → 1.2.3); on a tie, a plain release
@@ -1973,10 +2035,18 @@
     }
 
     // Which app versions a bundle's patches were made for. Sideport doesn't know the version Play would install,
-    // so this says what the patches target rather than claiming they fit this download.
-    function targetVersions(versions, all = false) {
-        if (!versions.length) return 'any version';
-        return `for v${all ? versions.join(' / ') : versions[0]}`;
+    // so this says what the patches target rather than claiming they fit this download. `entry` is a stored
+    // summary: { versions, experimental? }. The short form names the newest stable version; when every
+    // declared version is experimental it names the newest of those and says so.
+    function targetVersions(entry, all = false) {
+        const stable = entry.versions || [];
+        const experimental = entry.experimental || [];
+        const list = versions => (all ? versions : versions.slice(0, 1)).map(displayVersion).join(' / ');
+        if (!stable.length && !experimental.length) return 'any version';
+        if (!stable.length) return `for ${list(experimental)} (experimental)`;
+        return all && experimental.length
+            ? `for ${list(stable)}; experimental: ${list(experimental)}`
+            : `for ${list(stable)}`;
     }
 
     function morpheAppUrl(ctx, app) {
@@ -1989,27 +2059,32 @@
         const app = patchInfo(ctx.packageId);
         if (!app) return [];
         const appUrl = morpheAppUrl(ctx, app);
-        const describe = (patches, versions) => `${pluralPatches(patches)} · ${targetVersions(versions)}`;
+        // The count is every distinct patch across all declared versions; the version shown may support fewer of
+        // them, hence "up to".
+        const describe = entry => `up to ${pluralPatches(entry.patches)} · ${targetVersions(entry)}`;
         const rows = [];
         if (app.official) {
-            const hint = `${describe(app.official.patches, app.official.versions)}${app.official.apkRequired ? ' · full APK only' : ''}`;
+            const hint = `${describe(app.official)}${app.official.apkRequired ? ' · full APK only' : ''}`;
             rows.push({ id: 'morphe-official', label: 'Morphe (official)', color: MORPHE_BLUE, badge: 'Patch', badgeClass: 'pas-badge-morphe', url: MORPHE_OFFICIAL_PAGE, hint });
         }
-        const bundles = app.community.map(bundle => ({ ...bundle, recommended: isRecommendedBundle(bundle.repo) }));
+        const bundles = app.community.map(bundle => ({ ...bundle, recommended: isRecommendedBundle(bundle) }));
         // Stable sort: recommended first, otherwise keep the patch-count order from the index.
         bundles.sort((a, b) => b.recommended - a.recommended);
         bundles.forEach((bundle, index) => rows.push({
             id: `morphe-${index}`, label: bundle.bundle, color: MORPHE_TEAL,
             badge: bundle.recommended ? 'Recommended' : 'Patch', badgeClass: 'pas-badge-morphe',
-            url: bundle.recommended && bundle.repo ? `https://github.com/${bundle.repo}` : appUrl,
-            hint: `${bundle.author ? `by ${bundle.author} · ` : ''}${describe(bundle.patches, bundle.versions)}`
+            url: bundle.recommended ? `https://github.com/${bundle.repo}` : appUrl,
+            // A bundle's name and author are whatever its publisher wrote; for a recommended one the row shows the
+            // GitHub repo it was matched on, so a look-alike name can't borrow the badge unnoticed.
+            hint: `${bundle.recommended ? `${bundle.repo} · ` : bundle.author ? `by ${bundle.author} · ` : ''}${describe(bundle)}`
         }));
         return rows;
     }
 
-    function isRecommendedBundle(repo) {
-        if (!repo) return false;
-        const [owner, name] = repo.toLowerCase().split('/');
+    // Matches on the GitHub repo only: the same "owner/name" on Codeberg or GitLab is a different project.
+    function isRecommendedBundle(bundle) {
+        if (!bundle?.repo || bundle.source !== 'github') return false;
+        const [owner, name] = bundle.repo.toLowerCase().split('/');
         return RECOMMENDED_BUNDLES.some(entry => {
             const [wantOwner, wantName] = entry.toLowerCase().split('/');
             return owner === wantOwner && (wantName === '*' || name === wantName);
@@ -2037,15 +2112,15 @@
         const largest = Math.max(app.official?.patches || 0, ...app.community.map(bundle => bundle.patches));
         const sources = app.community.length + (app.official ? 1 : 0);
         const details = [
-            app.official ? `Morphe official — ${pluralPatches(app.official.patches)}, ${targetVersions(app.official.versions, true)}${app.official.apkRequired ? ', full APK only' : ''}` : null,
-            ...app.community.map(bundle => `${bundle.bundle}${bundle.author ? ` (${bundle.author})` : ''} — ${pluralPatches(bundle.patches)}, ${targetVersions(bundle.versions, true)}`)
+            app.official ? `Morphe official — up to ${pluralPatches(app.official.patches)}, ${targetVersions(app.official, true)}${app.official.apkRequired ? ', full APK only' : ''}` : null,
+            ...app.community.map(bundle => `${bundle.bundle}${bundle.author ? ` (${bundle.author})` : ''} — up to ${pluralPatches(bundle.patches)}, ${targetVersions(bundle, true)}`)
         ].filter(Boolean);
         const sourceCount = `${sources} source${sources === 1 ? '' : 's'}`;
         const chip = el('a', {
             className: 'pas-chip', href: morpheAppUrl(ctx, app), target: '_blank', rel: 'noopener noreferrer',
             title: `Morphe patches for this app (${sourceCount}):\n${details.join('\n')}`,
             'aria-label': `Morphe patches available: up to ${pluralPatches(largest)} in one bundle, from ${sourceCount}`
-        }, icon('extension'), el('span', { text: `Morphe · ${pluralPatches(largest)}` }));
+        }, icon('extension'), el('span', { text: `Morphe · up to ${pluralPatches(largest)}` }));
         chip.addEventListener('click', event => event.stopPropagation());
         if (existing) existing.replaceWith(chip); else anchor.after(chip);
     }
@@ -2255,7 +2330,7 @@
     function showToast(message) {
         let toast = document.querySelector('.pas-toast');
         if (!toast) {
-            toast = el('div', { className: 'pas-root pas-toast', role: 'status', 'aria-live': 'polite' });
+            toast = el('div', { className: 'pas-root pas-toast', role: 'status', 'aria-live': 'polite', lang: 'en' });
             document.body.append(toast);
         }
         applyTheme(toast);
@@ -2305,20 +2380,25 @@
             pageLanguage: document.documentElement.lang || null,
             signedIn: Boolean(document.querySelector('[aria-label*="Google Account" i], [aria-label*="account menu" i] img, a[href*="SignOutOptions"]')),
             route: route ? (route.isDetails ? route.key : 'search') : null, // not the search words themselves
-            widgets: [...document.querySelectorAll('[data-item-id]')]
-                .filter(element => element.getAttribute('data-item-id').includes('"'))
-                .slice(0, 5)
-                .map(element => `${element.getAttribute('data-item-id')}${isRendered(element) ? '' : ' (hidden)'} [${cleanText(element.textContent).slice(0, 30)}]`),
+            // Counts only. On a search page the widgets' ids are the top results' package ids, which hint at what was
+            // searched, and their text can carry account wording; diagnostics get pasted into public issues.
+            widgets: widgetCounts(),
             hiddenPlacementsSkipped: state.hiddenPlacements,
             mounted: Boolean(mount?.root.isConnected),
             mountStrategy: MOUNT_STRATEGIES[state.strategy],
             removalsByPlay: state.remounts,
-            package: mount?.ctx.packageId || null,
+            // Same reason: on a search page the mounted app is the top result.
+            package: route?.isDetails ? mount?.ctx.packageId || null : null,
             paid: mount ? !mount.ctx.isFree : null,
             theme: mount?.root.dataset.theme || null,
             morpheList: patchIndex ? { apps: patchAppCount(patchIndex), checked: new Date(patchIndex.fetchedAt).toISOString() } : null,
             recentFailures
         };
+    }
+
+    function widgetCounts() {
+        const widgets = [...document.querySelectorAll(WIDGET_SELECTOR)];
+        return { found: widgets.length, hidden: widgets.filter(widget => !isRendered(widget)).length };
     }
 
     async function copyDiagnostics() {
@@ -2380,6 +2460,11 @@
                 ? hostMatches(host, [entry])
                 : host === entry.slice(0, slash) && parsed.pathname.startsWith(entry.slice(slash));
         });
+    }
+
+    // Versions are stored as the source gave them; some already start with "v" ("v0.14"), so only one is shown.
+    function displayVersion(version) {
+        return `v${String(version).replace(/^v(?=\d)/i, '')}`;
     }
 
     function appendQuery(url, query) {
@@ -2445,6 +2530,8 @@
             .pas-root {
                 --pas-surface: #fff; --pas-surface-2: #f0f4f9; --pas-on: #1f1f1f; --pas-muted: #5e5e5e;
                 --pas-outline: #c4c7c5; --pas-divider: #e3e3e3; --pas-primary: #0b57d0;
+                /* Edges that are a control's only visible boundary (switch, filter box): at least 3:1 against both surfaces. */
+                --pas-control-outline: #747775;
                 --pas-tonal: #d3e3fd; --pas-on-tonal: #041e49;
                 --pas-hover: rgb(31 31 31 / .08); --pas-pressed: rgb(31 31 31 / .12);
                 --pas-ok: #146c2e; --pas-warn: #8a5300; --pas-error: #b3261e;
@@ -2455,6 +2542,7 @@
             .pas-root[data-theme="dark"] {
                 --pas-surface: #28292a; --pas-surface-2: #1e1f20; --pas-on: #e3e3e3; --pas-muted: #c4c7c5;
                 --pas-outline: #5c5f61; --pas-divider: #3c3d3e; --pas-primary: #a8c7fa;
+                --pas-control-outline: #8e918f;
                 --pas-tonal: #004a77; --pas-on-tonal: #c2e7ff;
                 --pas-hover: rgb(227 227 227 / .08); --pas-pressed: rgb(227 227 227 / .12);
                 --pas-ok: #6dd58c; --pas-warn: #ffb951; --pas-error: #f2b8b5;
@@ -2479,9 +2567,10 @@
                 box-shadow: 0 1px 2px rgb(0 0 0 / .25); color: #fff !important; text-decoration: none !important;
                 font: 500 14px/20px "Google Sans", Roboto, Arial, sans-serif; white-space: nowrap; text-shadow: 0 1px 1px rgb(0 0 0 / .25);
             }
-            .pas-chip::after { content: ""; position: absolute; inset: 0; border-radius: inherit; background: #fff; opacity: 0; transition: opacity .15s; }
-            .pas-chip:hover::after { opacity: .12; }
-            .pas-chip:active::after { opacity: .2; }
+            /* A dark overlay: lightening the gradient would drop the white text below 4.5:1 at the teal end. */
+            .pas-chip::after { content: ""; position: absolute; inset: 0; border-radius: inherit; background: #000; opacity: 0; transition: opacity .15s; }
+            .pas-chip:hover::after { opacity: .1; }
+            .pas-chip:active::after { opacity: .18; }
             .pas-chip .pas-icon { color: #fff; }
             .pas-badge.pas-badge-morphe { border-color: transparent; background: linear-gradient(135deg, ${MORPHE_BLUE} 0%, ${MORPHE_TEAL_TEXT} 100%); color: #fff; }
             .pas-main {
@@ -2512,7 +2601,7 @@
             .pas-pkg-row .pas-icon { width: 15px; height: 15px; }
             .pas-filter-wrap { padding: 4px 16px 8px; }
             .pas-filter {
-                width: 100%; height: 40px; padding: 0 16px; border: 1px solid var(--pas-outline); border-radius: 20px;
+                width: 100%; height: 40px; padding: 0 16px; border: 1px solid var(--pas-control-outline); border-radius: 20px;
                 background: var(--pas-surface-2); color: var(--pas-on); font: 14px Roboto, Arial, sans-serif; outline: none;
             }
             .pas-filter:focus { border-color: var(--pas-primary); box-shadow: inset 0 0 0 1px var(--pas-primary); }
@@ -2579,18 +2668,19 @@
             .pas-more-link { display: inline-flex; align-items: center; gap: 4px; margin-top: 6px; color: var(--pas-primary); font: 500 12px/16px "Google Sans", Roboto, Arial, sans-serif; text-decoration: none; }
             .pas-more-link:hover { text-decoration: underline; }
             .pas-more-link .pas-icon { width: 14px; height: 14px; color: ${MORPHE_TEAL}; }
-            .pas-support-filled { flex: none; background: #ff5e5b; color: #fff; }
-            .pas-support-filled .pas-icon { color: #fff; }
-            .pas-support-filled:hover { background: #e94e4b; }
+            /* Dark text: white on this coral is only 3:1. The hover colour is lighter, not darker, for the same reason. */
+            .pas-support-filled { flex: none; background: #ff5e5b; color: #1f1f1f; }
+            .pas-support-filled .pas-icon { color: #1f1f1f; }
+            .pas-support-filled:hover { background: #ff7471; }
 
             .pas-switch { display: flex; align-items: center; gap: 12px; padding: 8px 12px; border-radius: 12px; cursor: pointer; }
             .pas-switch input {
-                appearance: none; position: relative; flex: none; width: 36px; height: 20px; margin: 0; border: 2px solid var(--pas-outline);
+                appearance: none; position: relative; flex: none; width: 36px; height: 20px; margin: 0; border: 2px solid var(--pas-control-outline);
                 border-radius: 10px; background: var(--pas-surface-2); cursor: pointer; transition: background .15s, border-color .15s;
             }
             .pas-switch input::before {
                 content: ""; position: absolute; top: 2px; inset-inline-start: 2px; width: 12px; height: 12px; border-radius: 50%;
-                background: var(--pas-outline); transition: transform .15s, background .15s;
+                background: var(--pas-control-outline); transition: transform .15s, background .15s;
             }
             .pas-switch input:checked { background: var(--pas-primary); border-color: var(--pas-primary); }
             .pas-switch input:checked::before { transform: translateX(16px); background: var(--pas-surface); }

@@ -35,8 +35,9 @@
 ## 📦 Install
 
 1. Install a userscript manager: <img src="https://www.google.com/s2/favicons?domain=tampermonkey.net&amp;sz=32" width="16" height="16" alt=""> [Tampermonkey](https://www.tampermonkey.net/), <img src="https://www.google.com/s2/favicons?domain=violentmonkey.github.io&amp;sz=32" width="16" height="16" alt=""> [Violentmonkey](https://violentmonkey.github.io/) or <img src="https://www.google.com/s2/favicons?domain=greasespot.net&amp;sz=32" width="16" height="16" alt=""> [Greasemonkey](https://www.greasespot.net/) (Chrome, Edge, Firefox).
-2. **[Click here to install Sideport](https://github.com/heval99/sideport/raw/main/sideport.user.js)** and confirm in the manager.
-3. Open any app on [play.google.com](https://play.google.com/store/apps). 🎉
+2. **Chrome and Edge only:** let the manager run userscripts. Open `chrome://extensions` (or `edge://extensions`), click **Details** on the manager and turn on **Allow User Scripts**. On browser versions before 138 that switch doesn't exist; turn on **Developer mode** at the top right of the extensions page instead.
+3. **[Click here to install Sideport](https://github.com/heval99/sideport/raw/main/sideport.user.js)** and confirm in the manager.
+4. Open any app on [play.google.com](https://play.google.com/store/apps). 🎉
 
 > [!TIP]
 > The first time Sideport checks a source, your userscript manager asks whether the script may connect to that site. Choose **Always allow**, or allow each domain once.
@@ -70,14 +71,14 @@ A **Get APK** menu next to Play's Install button, with everything in one place:
 
 ### 🧩 Morphe patches
 
-<img src="https://www.google.com/s2/favicons?domain=morphe.software&amp;sz=32" width="16" height="16" alt=""> If [Morphe](https://morphe-patches.software/#apps) patches exist for the app, a **Morphe · N patches** button appears next to Get APK (N is the largest single bundle; hover it to see every source), and the menu lists the official patches and every community bundle, with the app version each one was made for. **Recommended bundles come first** and link to their repos:
+<img src="https://www.google.com/s2/favicons?domain=morphe.software&amp;sz=32" width="16" height="16" alt=""> If [Morphe](https://morphe-patches.software/#apps) patches exist for the app, a **Morphe · up to N patches** button appears next to Get APK (N is the most patches any single bundle has for the app, counted across every version it supports, so a given version may get fewer; hover it to see every source), and the menu lists the official patches and every community bundle, with the newest stable app version each one was made for (or the newest experimental one, marked as such, when that's all there is). **Recommended bundles come first**, show the GitHub repo they were matched on, and link to it:
 
 - 🐦 [**piko**](https://github.com/crimera/piko): X and Instagram
 - 🤫 [**Hush** bundles by SysAdminDoc](https://github.com/SysAdminDoc): Facebook, Messenger, Instagram, TikTok, Threads, Telegram, Pinterest
 - ⌨️ [**Gboard patches**](https://github.com/jasonwu1994/Gboard-patches) by jasonwu1994: Gboard
 - ⚽ [**Heval**](https://github.com/heval99/Heval-Morphe-Patches): Sofascore, BeSoccer, BoxBox and more
 
-The patch list stays fresh: Sideport checks Morphe for changes every 30 minutes (every 5 minutes while you browse apps that have no patches yet), which costs a few hundred bytes when nothing changed.
+The patch list stays fresh: whenever you're on a Play app or search page, Sideport checks Morphe for changes every 30 minutes (every 5 minutes while you browse apps that have no patches yet). When nothing changed, Sideport only asks whether it changed (how much that saves depends on your userscript manager); when something did, the whole list is downloaded again (about 6.6 MB uncompressed). The whole list is always fetched, so Morphe doesn't learn which app you're viewing.
 
 ### ⚡ And also
 
@@ -111,10 +112,14 @@ Your userscript manager's menu (click its icon on a Play page) also has **Open A
 
 ## 🔒 Privacy
 
-- 🚫 No analytics, no tracking, no accounts, no servers of its own.
-- 🌐 Sideport only talks to the sources listed above, and only while you're on a Play app or search page. Requests go straight from your browser to those sites (through your userscript manager), so they include any cookies you already have for that site; that's also what lets a passed Cloudflare check work for Sideport.
+- 🚫 No analytics, no tracking, no accounts, no servers of its own. Sideport never reads or sends your Google account details.
+- 🧩 **On every Play app or search page**, Sideport checks Morphe's public patch list (on morphe-patches.software and GitHub) as described [above](#-morphe-patches). It downloads the whole list, so those sites don't learn which app you're viewing.
+- 🔎 **When you open the Get APK menu** with **Check availability automatically** on (the default), Sideport asks each enabled direct-download source, and Uptodown, whether it has the app (for paid apps, only Uptodown). Each of those sites (up to six today) learns the app's package ID, your IP address and the time, like a normal visit. Turn the setting off and a site is only contacted when you click it.
+- 🍪 These requests go from your browser through your userscript manager and include any cookies you have for that site, so a site where you're signed in can link the lookup to your account there. (The same cookies are what let a Cloudflare check you've passed work for Sideport.)
+- 🔗 Clicking a download or a link opens that site directly, and it sees the visit as usual.
+- 💾 Sideport stores your settings and a summary of Morphe's patch list (about 570 KB) in your userscript manager. It doesn't store which apps you looked at; availability answers are kept only in memory for that tab. **Reset** in Settings clears both.
+- 📋 **Copy diagnostics** copies the app ID (on app pages), your userscript manager's name and version, and Sideport's own state, with no search words or other apps' IDs. Read it before you paste it anywhere public.
 - 👀 Like anything an extension adds to a page, Sideport's button is part of the Play page, so Google Play's own scripts could notice that you use it.
-- 💾 It stores two things in your userscript manager's local storage: your settings, and a compact summary of Morphe's patch list (about 200 KB).
 
 ## 🛡️ Safety
 

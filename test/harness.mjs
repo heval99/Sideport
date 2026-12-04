@@ -15,7 +15,8 @@ const EXPOSE = `state, probeCache, probeQueue, inflightRequests, recentFailures,
     recheckSources, el, morpheAppUrl, renderSourcesView, saveSettings, loadSettings, fetchPatchIndex, probeApkPure,
     getSettings: () => settings, setSettings: value => { settings = value; }, getPatchIndexVar: () => patchIndex,
     setPatchIndex: value => { patchIndex = value; }, activeProbes: () => activeProbes, findActionWidget, applyTheme,
-    isAllowedHost, renderPatchChip, scanRepoPage, parseRepoPage, headerValue, fileNameFromHeaders, collectDiagnostics, updateRow, ensureMenu, attachPatchChip, readCachedPatchIndex, fetchIndexPart, patchStatusText, onPatchIndexUpdated`;
+    isAllowedHost, renderPatchChip, scanRepoPage, parseRepoPage, headerValue, fileNameFromHeaders, collectDiagnostics, updateRow, ensureMenu, attachPatchChip, readCachedPatchIndex, fetchIndexPart, patchStatusText, onPatchIndexUpdated,
+    displayVersion, targetVersions, isRecommendedBundle, PATCH_META_KEY, PATCH_DATA_KEY`;
 
 function instrument(source, { fast = false, exportHook = true, count = [], replace = [] } = {}) {
     let code = source;

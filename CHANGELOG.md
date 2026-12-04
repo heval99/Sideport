@@ -2,6 +2,20 @@
 
 Small fixes and new recommendations bump the last number (1.0.1, 1.0.2…), and big features bump the middle one (1.1.0). Your userscript manager only offers an update when the version goes up.
 
+## 1.2.1 — unreleased
+
+Small fixes from an independent review.
+
+- **Guardian Project:** Signal downloads start again. The repo serves Signal from its own Amazon S3 folder, which Sideport now trusts. Only that folder is trusted, not the rest of S3.
+- **Versions** that a source already writes with a "v" no longer show as "vv0.14".
+- **Morphe patches:** the badge, the rows and the tooltip now say *up to N patches*, because a given app version may get fewer. Rows name the newest *stable* version a bundle supports, as Morphe Manager does. When a bundle only supports experimental versions, the row says so. The stored patch list is rebuilt once after the update, and the older copy is cleared.
+- **Recommended bundles** are matched on their GitHub repo, and the row shows that repo. A bundle with the same name on another site, or a look-alike name, no longer gets the badge.
+- **Reset** now also forgets the stored patch list and downloads it fresh.
+- **Copy diagnostics** no longer includes the package IDs or text of Play's buttons. On search pages it no longer names the top result either. It keeps only counts.
+- **Keyboard:** Escape clears a typed filter first, and a second Escape closes the menu.
+- **Accessibility:** Sideport's menu is marked as English, so screen readers pronounce it correctly on Play pages in other languages. The filter box and the switches have a stronger outline. The Ko-fi button uses dark text. The Morphe badge darkens on hover instead of fading.
+- **README:** the Chrome *Allow User Scripts* step is documented. The Privacy section now says plainly which sites learn which app you're viewing, and when. The size of the stored patch list is corrected (about 570 KB).
+
 ## 1.2.0 — 2026-10-11
 
 Fixes from a code review and testing pass. (The version jumps from 1.0.0 to 1.2.0 because test builds numbered 1.1.0–1.1.2 were briefly published before 1.0.0; this makes sure every install gets the update.)
